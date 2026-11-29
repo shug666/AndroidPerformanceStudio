@@ -120,6 +120,13 @@ pub(crate) struct ScreencastWorkspace {
     display_fps: u32,
     /// Last promotion instant, for the `PROMOTE_MIN_GAP` throttle.
     last_promoted: Option<std::time::Instant>,
+    /// Frames whose atlas tiles still need releasing. GPUI uploads every
+    /// promoted frame as a new atlas tile keyed by image id and only frees a
+    /// tile when `drop_image` is called - the Render source never evicts on its
+    /// own, so skipping the release leaks one full-resolution texture per
+    /// promoted frame in the GPU/GTT until the window closes (that leak is
+    /// what froze the display stack after minutes of casting).
+    retired_images: Vec<Arc<RenderImage>>,
     /// The mirror owns the whole window (shell-rendered overlay; ESC exits).
     fullscreen: bool,
     /// Focus anchor of the overlay so ESC reaches it without a global binding.
@@ -164,6 +171,7 @@ impl ScreencastWorkspace {
             tick_started_at: std::time::Instant::now(),
             display_fps: 0,
             last_promoted: None,
+            retired_images: Vec::new(),
             fullscreen: false,
             fullscreen_focus: cx.focus_handle(),
             send_input,
@@ -273,6 +281,11 @@ impl ScreencastWorkspace {
                                 && !matches!(state, ScrcpySessionState::Running { .. })
                             {
                                 this.fullscreen = false;
+                            }
+                            if !matches!(state, ScrcpySessionState::Running { .. })
+                                && let Some(previous) = this.frame.take()
+                            {
+                                this.retired_images.push(previous);
                             }
                             this.state = state;
                             cx.notify();
@@ -418,7 +431,10 @@ impl ScreencastWorkspace {
             if due {
                 self.last_promoted = Some(now);
                 self.promoted_since_tick += 1;
-                self.frame = Some(Arc::new(to_render_image(frame)));
+                let next = Arc::new(to_render_image(frame));
+                if let Some(previous) = self.frame.replace(next) {
+                    self.retired_images.push(previous);
+                }
                 promoted = true;
                 cx.notify();
             }
@@ -485,6 +501,9 @@ impl ScreencastWorkspace {
     fn stop(&mut self, cx: &mut Context<Self>) {
         // A stopped session has no surface to show fullscreen.
         self.fullscreen = false;
+        if let Some(previous) = self.frame.take() {
+            self.retired_images.push(previous);
+        }
         self.generation = self.generation.wrapping_add(1);
         if let Some(session) = self.session.take() {
             session.stop();
@@ -1084,7 +1103,14 @@ impl ScreencastWorkspace {
 }
 
 impl Render for ScreencastWorkspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Release atlas tiles of replaced frames here, where a Window handle
+        // exists: drain_frame only has the entity context.
+        if !self.retired_images.is_empty() {
+            for image in self.retired_images.drain(..) {
+                cx.drop_image(image, Some(window));
+            }
+        }
         let language = self.language;
         let colors = studio::StudioColors::from_theme(cx);
         let theme = cx.theme().clone();

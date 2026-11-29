@@ -2,6 +2,8 @@
 
 Date: 2026-11-28
 Status: accepted
+
+Extended by: [0041](0041-release-retired-mirror-atlas-tiles.md)
 Extends: [0039](0039-keep-the-screencast-mirror-live.md)
 
 ## Context

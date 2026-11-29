@@ -1348,10 +1348,20 @@ impl Studio {
         let focus = cx.focus_handle();
         let self_handle = cx.weak_entity();
         window.focus(&focus, cx);
+        // Debug-only launch destination: automation drives the app straight to
+        // a page without clicking through the rail (the same idea as
+        // APS_WINDOW_SIZE). Release builds always start at Home.
+        #[cfg(debug_assertions)]
+        let destination = std::env::var("APS_DESTINATION")
+            .ok()
+            .and_then(|value| debug_route_destination(&value))
+            .unwrap_or(Destination::Home);
+        #[cfg(not(debug_assertions))]
+        let destination = Destination::Home;
         let mut studio = Self {
             settings,
             settings_path,
-            destination: Destination::Home,
+            destination,
             cpu,
             ai,
             capture,
