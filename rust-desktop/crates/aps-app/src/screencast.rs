@@ -44,6 +44,9 @@ const PROMOTE_UPLOAD_CAP: f64 = 128.0 * 1024.0 * 1024.0;
 /// preset promote every frame of its 30 fps stream, matching scrcpy's display
 /// cadence; heavier presets stay bounded by the upload budget above.
 const PROMOTE_MIN_GAP: Duration = Duration::from_millis(33);
+/// Slack subtracted from the promotion gate so a stream delivering exactly one
+/// frame per gate is not halved by jitter (see `drain_frame`).
+const PROMOTE_GAP_TOLERANCE: Duration = Duration::from_millis(6);
 /// Keycodes reused from the control contract (spec §2.3).
 const KEYCODE_BACK: i32 = 4;
 const KEYCODE_HOME: i32 = 3;
@@ -243,6 +246,13 @@ impl ScreencastWorkspace {
                             this.display_fps = fps;
                             cx.notify();
                         }
+                        // Support-side diagnostic: the status line is the only
+                        // other place this number exists, and it is unreadable
+                        // when the window is covered or the user reports from
+                        // memory.
+                        if running && fps > 0 {
+                            eprintln!("[screencast] display {fps} fps");
+                        }
                     }
                     if let Some(session) = this.session.clone() {
                         let state = session.state();
@@ -425,9 +435,16 @@ impl ScreencastWorkspace {
             let bytes = u64::from(frame.width) * u64::from(frame.height) * 4;
             let bandwidth_gap = Duration::from_secs_f64(bytes as f64 / PROMOTE_UPLOAD_CAP);
             let gap = bandwidth_gap.max(PROMOTE_MIN_GAP);
+            // Compare against a gate slightly *shorter* than the gap. A stream
+            // that delivers one frame per gap lands within a millisecond either
+            // side of it, and an exact `>=` comparison then drops every other
+            // frame - the beat between the gate and the stream cadence halved
+            // the displayed rate (measured: 29-30 fps decoded and delivered by
+            // the session, ~10-20 fps shown).
+            let gate = gap.saturating_sub(PROMOTE_GAP_TOLERANCE);
             let due = self
                 .last_promoted
-                .map_or(true, |last| now.duration_since(last) >= gap);
+                .map_or(true, |last| now.duration_since(last) >= gate);
             if due {
                 self.last_promoted = Some(now);
                 self.promoted_since_tick += 1;

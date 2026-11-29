@@ -31,6 +31,12 @@ Two defects surfaced once the mirror ran on iGPU hosts for minutes at a time:
   computes (`ScreencastWorkspace::viewport()`). Picture and input now share one
   source of truth, letterboxing replaces cropping, and GPUI's aspect-ratio
   fallback can no longer resize the element.
+- The promotion gate compares against a gap **six milliseconds shorter** than
+  the computed one. A stream delivering one frame per gap lands a millisecond
+  either side of it, and an exact `>=` comparison halved the displayed rate by
+  dropping every other frame: the session reported 29-30 fps decoded and
+  delivered, while the canvas showed 9-20 fps. With the tolerance the mirror
+  shows a median 26 fps during sustained scrolling against the same stream.
 - Promotions are **throttled to a texture-upload bandwidth cap**
   (`PROMOTE_UPLOAD_CAP`), with a cadence floor (`PROMOTE_MIN_GAP`). The frame
   pump still drains the socket at stream cadence and keeps only the newest
