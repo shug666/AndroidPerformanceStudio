@@ -39,10 +39,11 @@ const FRAME_PUMP_IDLE_WAIT: Duration = Duration::from_millis(8);
 /// width*height*4 bytes per promotion stay under this rate, with a floor at
 /// `PROMOTE_MIN_GAP`; the pump still drains at stream cadence and keeps the
 /// newest frame meanwhile.
-const PROMOTE_UPLOAD_CAP: f64 = 80.0 * 1024.0 * 1024.0;
-/// Fastest promotion cadence regardless of frame size (a still screen costs
-/// nothing, and 20 fps reads as smooth for a mirror).
-const PROMOTE_MIN_GAP: Duration = Duration::from_millis(50);
+const PROMOTE_UPLOAD_CAP: f64 = 128.0 * 1024.0 * 1024.0;
+/// Fastest promotion cadence regardless of frame size. 33 ms lets the Fluent
+/// preset promote every frame of its 30 fps stream, matching scrcpy's display
+/// cadence; heavier presets stay bounded by the upload budget above.
+const PROMOTE_MIN_GAP: Duration = Duration::from_millis(33);
 /// Keycodes reused from the control contract (spec §2.3).
 const KEYCODE_BACK: i32 = 4;
 const KEYCODE_HOME: i32 = 3;

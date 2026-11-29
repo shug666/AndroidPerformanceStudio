@@ -31,11 +31,13 @@ Two defects surfaced once the mirror ran on iGPU hosts for minutes at a time:
   computes (`ScreencastWorkspace::viewport()`). Picture and input now share one
   source of truth, letterboxing replaces cropping, and GPUI's aspect-ratio
   fallback can no longer resize the element.
-- Promotions are **throttled to a texture-upload bandwidth cap** of 80 MB/s
-  (`PROMOTE_UPLOAD_CAP`), with a 50 ms floor (`PROMOTE_MIN_GAP`). The frame
+- Promotions are **throttled to a texture-upload bandwidth cap**
+  (`PROMOTE_UPLOAD_CAP`), with a cadence floor (`PROMOTE_MIN_GAP`). The frame
   pump still drains the socket at stream cadence and keeps only the newest
-  frame; skipped promotions park the pump instead of spinning. Effective
-  cadence: Fluent ~20 fps, HD ~12 fps, Native ~8 fps.
+  frame; skipped promotions park the pump instead of spinning. After the 0041
+  leak fix proved the steady-state cost benign, the budget was raised to
+  128 MB/s with a 33 ms floor, so Fluent promotes every frame of its 30 fps
+  stream and the heavier presets stay bounded by the upload budget.
 - **Fluent (1280 px, 30 fps, 4 Mbps) is the default preset** instead of
   Native, so an out-of-the-box cast costs ~4 MB per promotion, not ~9 MB.
 
