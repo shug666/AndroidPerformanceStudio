@@ -1071,10 +1071,22 @@ impl ScreencastWorkspace {
             // never sends: at a 125 Hz pointer that is ~125 extra control
             // messages per second sharing the socket the drag depends on, and
             // Android processes every one of them.
-            if !this.pointer_pressed {
+            //
+            // The event's own button state decides, not `pointer_pressed`: a
+            // release outside the canvas never reaches `on_mouse_up`, and a
+            // stale flag would then keep dragging the device with no button
+            // held.
+            let Some(button) = event.pressed_button else {
+                this.pointer_pressed = false;
                 return;
-            }
-            this.send_touch(ACTION_MOVE, event.position, 1.0, BUTTON_PRIMARY);
+            };
+            this.pointer_pressed = true;
+            let buttons = if button == MouseButton::Right {
+                BUTTON_SECONDARY
+            } else {
+                BUTTON_PRIMARY
+            };
+            this.send_touch(ACTION_MOVE, event.position, 1.0, buttons);
         }))
         .on_mouse_up(
             MouseButton::Left,

@@ -33,7 +33,11 @@ path:
   byte-identical; `into_inner` commits a partially built message rather than
   dropping it.
 - Only a pressed pointer injects motion. Idle motion sends nothing, matching
-  scrcpy's SDK mouse mode; `ACTION_HOVER_MOVE` is gone from the UI layer.
+  scrcpy's SDK mouse mode; `ACTION_HOVER_MOVE` is gone from the UI layer. The
+  decision reads the event's own `pressed_button` rather than the sticky
+  `pointer_pressed` flag: a release outside the canvas never reaches
+  `on_mouse_up`, and a stale flag would otherwise keep dragging the device
+  with no button held.
 
 ## Consequences
 
