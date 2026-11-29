@@ -111,24 +111,54 @@ impl From<std::io::Error> for ControlWriteError {
 
 pub type ControlResult<T = ()> = Result<T, ControlWriteError>;
 
+/// Upper bound of one control message (the clipboard message is the largest at
+/// 4 + 5 + 4 + len, and this writer never exceeds a handful of fields).
+const MESSAGE_CAPACITY: usize = 64;
+
 /// Buffered big-endian writer over the control socket (§2: Kotlin used
 /// `DataOutputStream(BufferedOutputStream(raw))`; each message is flushed).
+///
+/// Fields accumulate in `message` and leave for the socket as **one** write in
+/// `finish_message`. Writing the fields straight to the socket issued seven
+/// writes per touch event, which Nagle turned into seven segments; a pointer
+/// moving at 125 Hz then put ~875 syscalls and packets per second on the input
+/// path, and every extra segment is latency the device feels before it moves.
 pub struct ControlWriter<W: Write> {
     writer: W,
+    /// One message under construction; cleared by `finish_message`.
+    message: Vec<u8>,
 }
 
 impl<W: Write> ControlWriter<W> {
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            message: Vec::with_capacity(MESSAGE_CAPACITY),
+        }
     }
 
     /// Takes back the inner writer (used to close/shutdown on session finish).
-    pub fn into_inner(self) -> W {
+    pub fn into_inner(mut self) -> W {
+        // A partially built message must not be silently dropped.
+        if !self.message.is_empty() {
+            let _ = self.commit();
+        }
         self.writer
     }
 
     pub fn flush(&mut self) -> ControlResult<()> {
+        self.commit()?;
         self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Hands the accumulated message to the socket in a single write.
+    fn commit(&mut self) -> ControlResult<()> {
+        if self.message.is_empty() {
+            return Ok(());
+        }
+        self.writer.write_all(&self.message)?;
+        self.message.clear();
         Ok(())
     }
 
@@ -149,13 +179,14 @@ impl<W: Write> ControlWriter<W> {
         action_button: i32,
         buttons: i32,
     ) -> ControlResult<()> {
-        self.writer.write_all(&[INJECT_TOUCH_EVENT, action])?;
-        self.writer.write_all(&pointer_id.to_be_bytes())?;
+        self.message
+            .extend_from_slice(&[INJECT_TOUCH_EVENT, action]);
+        self.message.extend_from_slice(&pointer_id.to_be_bytes());
         self.write_position(x, y, screen_width, screen_height)?;
-        self.writer
-            .write_all(&pressure_to_u16(pressure).to_be_bytes())?;
-        self.writer.write_all(&action_button.to_be_bytes())?;
-        self.writer.write_all(&buttons.to_be_bytes())?;
+        self.message
+            .extend_from_slice(&pressure_to_u16(pressure).to_be_bytes());
+        self.message.extend_from_slice(&action_button.to_be_bytes());
+        self.message.extend_from_slice(&buttons.to_be_bytes());
         self.finish_message()
     }
 
@@ -178,13 +209,13 @@ impl<W: Write> ControlWriter<W> {
         scroll_y: f32,
         buttons: i32,
     ) -> ControlResult<()> {
-        self.writer.write_all(&[INJECT_SCROLL_EVENT])?;
+        self.message.extend_from_slice(&[INJECT_SCROLL_EVENT]);
         self.write_position(x, y, screen_width, screen_height)?;
-        self.writer
-            .write_all(&scroll_to_i16(scroll_x).to_be_bytes())?;
-        self.writer
-            .write_all(&scroll_to_i16(scroll_y).to_be_bytes())?;
-        self.writer.write_all(&buttons.to_be_bytes())?;
+        self.message
+            .extend_from_slice(&scroll_to_i16(scroll_x).to_be_bytes());
+        self.message
+            .extend_from_slice(&scroll_to_i16(scroll_y).to_be_bytes());
+        self.message.extend_from_slice(&buttons.to_be_bytes());
         self.finish_message()
     }
 
@@ -196,10 +227,10 @@ impl<W: Write> ControlWriter<W> {
         repeat: i32,
         meta_state: i32,
     ) -> ControlResult<()> {
-        self.writer.write_all(&[INJECT_KEYCODE, action])?;
-        self.writer.write_all(&keycode.to_be_bytes())?;
-        self.writer.write_all(&repeat.to_be_bytes())?;
-        self.writer.write_all(&meta_state.to_be_bytes())?;
+        self.message.extend_from_slice(&[INJECT_KEYCODE, action]);
+        self.message.extend_from_slice(&keycode.to_be_bytes());
+        self.message.extend_from_slice(&repeat.to_be_bytes());
+        self.message.extend_from_slice(&meta_state.to_be_bytes());
         self.finish_message()
     }
 
@@ -219,9 +250,10 @@ impl<W: Write> ControlWriter<W> {
                 max: INJECT_TEXT_MAX_LENGTH,
             });
         }
-        self.writer.write_all(&[INJECT_TEXT])?;
-        self.writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        self.writer.write_all(bytes)?;
+        self.message.extend_from_slice(&[INJECT_TEXT]);
+        self.message
+            .extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        self.message.extend_from_slice(bytes);
         self.finish_message()
     }
 
@@ -234,54 +266,56 @@ impl<W: Write> ControlWriter<W> {
                 max: SET_CLIPBOARD_MAX_BYTES,
             });
         }
-        self.writer.write_all(&[SET_CLIPBOARD])?;
-        self.writer.write_all(&sequence.to_be_bytes())?;
-        self.writer.write_all(&[u8::from(paste)])?;
-        self.writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-        self.writer.write_all(bytes)?;
+        self.message.extend_from_slice(&[SET_CLIPBOARD]);
+        self.message.extend_from_slice(&sequence.to_be_bytes());
+        self.message.extend_from_slice(&[u8::from(paste)]);
+        self.message
+            .extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        self.message.extend_from_slice(bytes);
         self.finish_message()
     }
 
     /// getClipboard (type 8, 2 bytes; spec §2.2).
     pub fn get_clipboard(&mut self, copy_key: u8) -> ControlResult<()> {
-        self.writer.write_all(&[GET_CLIPBOARD, copy_key])?;
+        self.message.extend_from_slice(&[GET_CLIPBOARD, copy_key]);
         self.finish_message()
     }
 
     /// backOrScreenOn (type 4, 2 bytes; spec §2.2).
     pub fn back_or_screen_on(&mut self, action: u8) -> ControlResult<()> {
-        self.writer.write_all(&[BACK_OR_SCREEN_ON, action])?;
+        self.message.extend_from_slice(&[BACK_OR_SCREEN_ON, action]);
         self.finish_message()
     }
 
     /// expandNotificationPanel (type 5, empty payload; spec §2.2).
     pub fn expand_notification_panel(&mut self) -> ControlResult<()> {
-        self.writer.write_all(&[EXPAND_NOTIFICATION_PANEL])?;
+        self.message.extend_from_slice(&[EXPAND_NOTIFICATION_PANEL]);
         self.finish_message()
     }
 
     /// collapsePanels (type 7, empty payload; spec §2.2).
     pub fn collapse_panels(&mut self) -> ControlResult<()> {
-        self.writer.write_all(&[COLLAPSE_PANELS])?;
+        self.message.extend_from_slice(&[COLLAPSE_PANELS]);
         self.finish_message()
     }
 
     /// rotateDevice (type 11, empty payload; spec §2.2).
     pub fn rotate_device(&mut self) -> ControlResult<()> {
-        self.writer.write_all(&[ROTATE_DEVICE])?;
+        self.message.extend_from_slice(&[ROTATE_DEVICE]);
         self.finish_message()
     }
 
     /// resetVideo (type 17, empty payload; spec §2.1/§A.10).
     pub fn reset_video(&mut self) -> ControlResult<()> {
-        self.writer.write_all(&[RESET_VIDEO])?;
+        self.message.extend_from_slice(&[RESET_VIDEO]);
         self.finish_message()
     }
 
     /// setDisplayPower (type 10, 2 bytes; `on` = 1 lights the display without
     /// sleeping; the video stream continues, spec §2.2).
     pub fn set_display_power(&mut self, on: bool) -> ControlResult<()> {
-        self.writer.write_all(&[SET_DISPLAY_POWER, u8::from(on)])?;
+        self.message
+            .extend_from_slice(&[SET_DISPLAY_POWER, u8::from(on)]);
         self.finish_message()
     }
 
@@ -294,14 +328,16 @@ impl<W: Write> ControlWriter<W> {
         screen_width: u16,
         screen_height: u16,
     ) -> std::io::Result<()> {
-        self.writer.write_all(&x.to_be_bytes())?;
-        self.writer.write_all(&y.to_be_bytes())?;
-        self.writer.write_all(&screen_width.to_be_bytes())?;
-        self.writer.write_all(&screen_height.to_be_bytes())
+        self.message.extend_from_slice(&x.to_be_bytes());
+        self.message.extend_from_slice(&y.to_be_bytes());
+        self.message.extend_from_slice(&screen_width.to_be_bytes());
+        self.message.extend_from_slice(&screen_height.to_be_bytes());
+        Ok(())
     }
 
     /// Every message is flushed immediately (spec §2).
     fn finish_message(&mut self) -> ControlResult<()> {
+        self.commit()?;
         self.writer.flush()?;
         Ok(())
     }
@@ -313,6 +349,42 @@ mod tests {
 
     fn written(writer: ControlWriter<Vec<u8>>) -> Vec<u8> {
         writer.into_inner()
+    }
+
+    /// Counts the write syscalls a message needs: each one is a separate TCP
+    /// segment on the input path, and a drag issues one message per pointer
+    /// motion.
+    #[derive(Default)]
+    struct CountingWriter {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One pointer event must leave as exactly one write: the fields are
+    /// assembled first, so Nagle and the syscall path see a single segment
+    /// instead of the seven a field-at-a-time writer produced.
+    #[test]
+    fn a_touch_message_leaves_in_a_single_write() {
+        let mut writer = ControlWriter::new(CountingWriter::default());
+        writer
+            .inject_touch(ACTION_MOVE, 0, 10, 20, 1080, 2400, 1.0, 0, BUTTON_PRIMARY)
+            .expect("touch write");
+        let inner = writer.into_inner();
+        assert_eq!(inner.writes, 1, "one write per control message");
+        assert_eq!(inner.bytes.len(), 32);
+        assert_eq!(inner.bytes[0], 2, "INJECT_TOUCH_EVENT");
     }
 
     /// Spec §10 ScrcpyControlWriterTest ①: exact 32-byte injectTouch.

@@ -56,7 +56,6 @@ const KEYCODE_SLEEP: i32 = 223;
 const ACTION_DOWN: u8 = 0;
 const ACTION_UP: u8 = 1;
 const ACTION_MOVE: u8 = 2;
-const ACTION_HOVER_MOVE: u8 = 7;
 const BUTTON_PRIMARY: i32 = 1;
 const BUTTON_SECONDARY: i32 = 2;
 
@@ -1067,12 +1066,15 @@ impl ScreencastWorkspace {
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
-            let (action, pressure, buttons) = if this.pointer_pressed {
-                (ACTION_MOVE, 1.0, BUTTON_PRIMARY)
-            } else {
-                (ACTION_HOVER_MOVE, 0.0, 0)
-            };
-            this.send_touch(action, event.position, pressure, buttons);
+            // Only a pressed pointer reaches the device. Idle motion used to be
+            // injected as ACTION_HOVER_MOVE, which scrcpy's default mouse mode
+            // never sends: at a 125 Hz pointer that is ~125 extra control
+            // messages per second sharing the socket the drag depends on, and
+            // Android processes every one of them.
+            if !this.pointer_pressed {
+                return;
+            }
+            this.send_touch(ACTION_MOVE, event.position, 1.0, BUTTON_PRIMARY);
         }))
         .on_mouse_up(
             MouseButton::Left,

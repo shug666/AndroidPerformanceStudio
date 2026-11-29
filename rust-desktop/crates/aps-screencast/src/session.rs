@@ -824,6 +824,13 @@ fn run_session(inner: Arc<SessionInner>) {
         }
     };
 
+    // The control socket carries input events, one small message per pointer
+    // motion. Nagle would hold each of them until the previous segment is
+    // acknowledged - up to the peer's delayed-ACK timer - which reads as a
+    // sluggish drag. scrcpy sets TCP_NODELAY here for the same reason; only
+    // the video socket had it.
+    let _ = control.set_nodelay(true);
+
     mark_phase(&inner.metrics.connected_ms);
     // §1.2 step 8: device name (64 B) + video metadata (12 B) on the video
     // socket; codec must be h264.
