@@ -86,6 +86,42 @@ const STDERR_TAIL_BYTES: usize = 4096;
 /// Exact argv used by the CLI backend. The first four options are latency
 /// critical for a live mirror and measured — see the module docs for the
 /// before/after numbers; do not drop them without re-measuring.
+/// `-hwaccel auto` is the production decode path: ffmpeg engages VA-API when
+/// the host has a usable iGPU and silently falls back to software decoding
+/// where it does not, so one argv fits every machine. Measured on the iGPU
+/// reference host: 28.1 fps average versus 25.5 software, worst inter-frame
+/// gap 536 ms versus 812, first frame 1.4 s versus 3.3 s - and the decode CPU
+/// leaves the CPU entirely, which is what kept the host laggy while casting.
+/// Software decode measured 111% of one core at this resolution; the hardware
+/// path's remaining cost is the NV12 download and BGRA conversion.
+///
+/// `APS_HWACCEL=off` opts out for debugging.
+pub const HWACCEL_ARGV: [&str; 2] = ["-hwaccel", "auto"];
+
+/// The argv actually used: `FFMPEG_DECODER_ARGV` with the hwaccel option
+/// spliced in unless `APS_HWACCEL=off`. Without `hwaccel_output_format` the
+/// decoder auto-downloads each frame to system memory (NV12) right after the
+/// GPU decode, and the existing `pix_fmt bgra` output does the rest - the
+/// shape verified by hand on the reference host.
+pub fn ffmpeg_decoder_argv() -> Vec<&'static str> {
+    let hwaccel = std::env::var("APS_HWACCEL").ok().as_deref() != Some("off");
+    let base = FFMPEG_DECODER_ARGV.to_vec();
+    if !hwaccel {
+        return base;
+    }
+    // All input options (hwaccel included) must precede `-i`, so splice
+    // directly in front of it.
+    let split = base
+        .iter()
+        .position(|arg| *arg == "-i")
+        .expect("decoder argv contains the input separator");
+    let mut argv = Vec::with_capacity(base.len() + HWACCEL_ARGV.len());
+    argv.extend_from_slice(&base[..split]);
+    argv.extend_from_slice(&HWACCEL_ARGV);
+    argv.extend_from_slice(&base[split..]);
+    argv
+}
+
 pub const FFMPEG_DECODER_ARGV: [&str; 18] = [
     "-nostdin",
     "-loglevel",
@@ -486,7 +522,7 @@ fn teardown_process(process: DecodeProcess) {
 fn spawn_decode_process(executable: &Path) -> Result<DecodeProcess, String> {
     let mut command = Command::new(executable);
     command
-        .args(FFMPEG_DECODER_ARGV)
+        .args(ffmpeg_decoder_argv())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -869,7 +905,7 @@ mod tests {
         height: u32,
     ) -> Option<Vec<u8>> {
         let mut child = Command::new(executable)
-            .args(FFMPEG_DECODER_ARGV)
+            .args(ffmpeg_decoder_argv())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

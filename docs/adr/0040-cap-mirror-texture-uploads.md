@@ -59,3 +59,24 @@ Two defects surfaced once the mirror ran on iGPU hosts for minutes at a time:
   20 fps again.
 - `wgpu-hal` swapchain-semaphore panics observed on window teardown are a
   separate upstream issue and are not addressed here.
+
+## Update (2026-12-01): hardware decode is now the default
+
+The remaining host cost was the software decoder itself (111% of one core at
+this resolution), which the user experiences as machine-wide lag while
+casting. `FFMPEG_DECODER_ARGV` now carries `-hwaccel auto`: ffmpeg engages
+VA-API when a usable iGPU exists and silently falls back to software where it
+does not, so the same argv fits every machine (`APS_HWACCEL=off` opts out).
+Verified on the reference iGPU host: "Initialised VAAPI connection ... Intel
+iHD driver", 29/29 frames from a captured stream, and a same-protocol
+live_probe comparison of 20.9 s casting: 28.1 fps average versus 25.5
+software, worst inter-frame gap 536 ms versus 812 ms, first frame 1.4 s
+versus 3.3 s - the first frame is now faster than scrcpy's on the same
+device, which paid the identical device-side boot.
+
+Two implementation notes stand for whoever touches this next: input options
+(`-hwaccel ...`) must be spliced **before** `-i` - placing them after it
+silently disabled hardware decode and produced zero frames from the live
+pipe; and without `hwaccel_output_format` the decoder auto-downloads each
+frame to system NV12 right after the GPU decode, which is what keeps the
+existing `pix_fmt bgra` output working unchanged.
