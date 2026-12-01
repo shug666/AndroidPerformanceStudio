@@ -145,7 +145,7 @@ pub const FFMPEG_DECODER_ARGV: [&str; 18] = [
     "-f",
     "rawvideo",
     "-pix_fmt",
-    "bgra",
+    "nv12",
     "pipe:1",
 ];
 
@@ -163,14 +163,46 @@ pub struct DecoderStats {
     pub frames_dropped: u64,
 }
 
-/// One decoded frame: tightly packed BGRA (Skia N32 / AV_PIX_FMT_BGRA layout),
-/// independently allocated per frame; consumers must not hold frames across
-/// the decode loop (spec §5.2).
+/// One decoded frame in NV12 layout (Y plane, then interleaved UV), as the
+/// hardware decoder emits it after the auto-download; the consumer converts to
+/// BGRA only for frames it actually displays. Independently allocated per
+/// frame; consumers must not hold frames across the decode loop (spec §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BgraFrame {
-    pub bgra: Vec<u8>,
+pub struct Nv12Frame {
+    pub nv12: Vec<u8>,
     pub width: u32,
     pub height: u32,
+}
+
+impl Nv12Frame {
+    /// NV12 → BGRA, limited range BT.709: the matrix the stream's SPS VUI
+    /// signals for modern Android display capture, which is what the previous
+    /// in-ffmpeg swscale honored (validated against swscale output on a real
+    /// capture: max channel delta 4, i.e. rounding). A stream signaling BT.601
+    /// would show a slight color shift until VUI parsing picks the matrix
+    /// dynamically. Runs per *displayed* frame.
+    pub fn to_bgra(&self) -> Vec<u8> {
+        use yuvutils_rs::{YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
+        let mut bgra = vec![0u8; self.width as usize * self.height as usize * 4];
+        let image = YuvBiPlanarImage {
+            y_plane: &self.nv12[..(self.width as usize * self.height as usize)],
+            y_stride: self.width,
+            uv_plane: &self.nv12[(self.width as usize * self.height as usize)..],
+            uv_stride: self.width,
+            width: self.width,
+            height: self.height,
+        };
+        yuvutils_rs::yuv_nv12_to_bgra(
+            &image,
+            &mut bgra,
+            self.width * 4,
+            YuvRange::Limited,
+            YuvStandardMatrix::Bt709,
+            YuvConversionMode::Balanced,
+        )
+        .expect("NV12 buffer is sized by the decoder");
+        bgra
+    }
 }
 
 /// Whether `payload` already ends with an AUD NAL (some encoders emit them;
@@ -235,7 +267,7 @@ pub trait FrameDecoder: Send {
         payload: &[u8],
         width: u32,
         height: u32,
-    ) -> std::io::Result<Option<BgraFrame>>;
+    ) -> std::io::Result<Option<Nv12Frame>>;
 
     /// Drop all decoder state. The CLI backend kills and restarts the process.
     fn reset(&mut self);
@@ -420,9 +452,10 @@ impl FrameDecoder for FfmpegCliDecoder {
         payload: &[u8],
         width: u32,
         height: u32,
-    ) -> std::io::Result<Option<BgraFrame>> {
+    ) -> std::io::Result<Option<Nv12Frame>> {
         self.ensure_process();
-        let need = u64::from(width) * u64::from(height) * 4;
+        // NV12: Y plane + interleaved UV at half resolution.
+        let need = u64::from(width) * u64::from(height) * 3 / 2;
         let need = usize::try_from(need)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         let frame_wait = self.frame_wait;
@@ -461,8 +494,8 @@ impl FrameDecoder for FfmpegCliDecoder {
                     stats
                         .frames_dropped
                         .fetch_add(dropped as u64, Ordering::Relaxed);
-                    return Ok(Some(BgraFrame {
-                        bgra: out,
+                    return Ok(Some(Nv12Frame {
+                        nv12: out,
                         width,
                         height,
                     }));
@@ -829,7 +862,7 @@ mod tests {
     /// line) when ffmpeg/libx264 is unavailable, per the porting task's
     /// §10-equivalent decoder test contract.
     #[test]
-    fn ffmpeg_cli_backend_decodes_testsrc_to_bgra_frames() {
+    fn ffmpeg_cli_backend_decodes_testsrc_to_nv12_frames() {
         let Some(executable) = discover_executable() else {
             eprintln!("SKIP: ffmpeg not found on PATH/FFMPEG_EXECUTABLE");
             return;
@@ -882,10 +915,10 @@ mod tests {
         let last = frames.last().expect("the clip must decode to a frame");
         assert_eq!(last.width, 64);
         assert_eq!(last.height, 64);
-        assert_eq!(last.bgra.len(), 64 * 64 * 4);
+        assert_eq!(last.nv12.len(), 64 * 64 * 3 / 2);
         if let Some(reference_last) = reference_last {
             assert_eq!(
-                last.bgra, reference_last,
+                last.nv12, reference_last,
                 "the newest-frame-wins drain must end on the clip's last frame"
             );
         }
@@ -922,7 +955,8 @@ mod tests {
         let _ = stdout.read_to_end(&mut sink);
         let _ = writer.join();
         let _ = child.wait();
-        let frame_len = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
+        // The reference run must match the production output format: NV12.
+        let frame_len = usize::try_from(u64::from(width) * u64::from(height) * 3 / 2).ok()?;
         if sink.len() < frame_len {
             return None;
         }

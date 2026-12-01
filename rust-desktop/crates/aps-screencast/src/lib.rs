@@ -28,7 +28,7 @@ pub mod record;
 pub mod session;
 pub mod video_stream;
 
-pub use decoder::{BgraFrame, FrameDecoder};
+pub use decoder::{FrameDecoder, Nv12Frame};
 pub use quality::ScreencastQuality;
 pub use session::{ScrcpySession, ScrcpySessionState, SessionConfig};
 

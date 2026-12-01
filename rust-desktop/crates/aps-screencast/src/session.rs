@@ -41,7 +41,7 @@
 use crate::control::{
     ControlResult, ControlWriter, KEYCODE_APP_SWITCH, KEYCODE_BACK, KEYCODE_HOME, POINTER_ID_MOUSE,
 };
-use crate::decoder::{BgraFrame, FrameDecoder};
+use crate::decoder::{FrameDecoder, Nv12Frame};
 use crate::device_message::{DeviceMessageReader, drain_device_messages};
 use crate::launcher::{ACCEPT_TIMEOUT_MS, AdbRunner, LaunchError, LaunchedServer};
 use crate::quality::ScreencastQuality;
@@ -319,7 +319,7 @@ impl LaunchEnvironment for AdbLaunchEnvironment {
 
 /// Frame stream handle returned by [`ScrcpySession::start`]; a dead receiver
 /// (sender dropped) means no active run owns the channel.
-pub type FrameReceiver = Receiver<BgraFrame>;
+pub type FrameReceiver = Receiver<Nv12Frame>;
 
 struct SessionInner {
     config: SessionConfig,
@@ -331,7 +331,7 @@ struct SessionInner {
     /// Shutdown handles so `finish` can unblock the readers from any thread.
     video_socket: Mutex<Option<TcpStream>>,
     control_socket: Mutex<Option<TcpStream>>,
-    frames_sender: Mutex<Option<SyncSender<BgraFrame>>>,
+    frames_sender: Mutex<Option<SyncSender<Nv12Frame>>>,
     /// Pipeline counters (startup latency, frames, drops, decoder load).
     metrics: Arc<MetricCounters>,
     /// Active MP4 recording (§6.2 video loop tees packets into it); taken by
@@ -932,7 +932,7 @@ fn run_video_loop(
     reader: &mut StreamReader<TcpStream>,
     decoder: &mut dyn FrameDecoder,
     metadata: &crate::video_stream::VideoMetadata,
-    sender: &SyncSender<BgraFrame>,
+    sender: &SyncSender<Nv12Frame>,
     metrics: &MetricCounters,
     serial: &str,
 ) {
@@ -1237,9 +1237,9 @@ mod tests {
             _payload: &[u8],
             width: u32,
             height: u32,
-        ) -> std::io::Result<Option<BgraFrame>> {
-            Ok(Some(BgraFrame {
-                bgra: vec![0xAA; (width * height * 4) as usize],
+        ) -> std::io::Result<Option<Nv12Frame>> {
+            Ok(Some(Nv12Frame {
+                nv12: vec![0xAA; (width * height * 3 / 2) as usize],
                 width,
                 height,
             }))
@@ -1705,7 +1705,7 @@ mod tests {
             .expect("decoded frame");
         assert_eq!(frame.width, 320);
         assert_eq!(frame.height, 240);
-        assert_eq!(frame.bgra.len(), 320 * 240 * 4);
+        assert_eq!(frame.nv12.len(), 320 * 240 * 3 / 2);
         let state = wait_for_state(&session, Duration::from_secs(5), |state| {
             *state == ScrcpySessionState::Disconnected
         });
@@ -1906,7 +1906,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(8))
             .expect("real decoder must deliver at least one frame while the stream is live");
         assert_eq!((frame.width, frame.height), (640, 480));
-        assert_eq!(frame.bgra.len(), 640 * 480 * 4);
+        assert_eq!(frame.nv12.len(), 640 * 480 * 3 / 2);
         session.stop();
     }
 }

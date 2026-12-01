@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 aps-adb = { path = "../aps-adb" }
+yuvutils-rs.workspace = true

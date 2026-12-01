@@ -9,7 +9,7 @@ use aps_adb::{AdbClient, AdbLocator};
 use aps_platform::CancellationToken;
 use aps_screencast::launcher::{AdbOutput, AdbRunner};
 use aps_screencast::session::FrameReceiver;
-use aps_screencast::{BgraFrame, ScrcpySession, ScrcpySessionState, ScreencastQuality};
+use aps_screencast::{Nv12Frame, ScrcpySession, ScrcpySessionState, ScreencastQuality};
 use aps_ui_foundation::{Language, TextKey, typography};
 use gpui_kit::{
     component::{
@@ -444,7 +444,7 @@ impl ScreencastWorkspace {
             let gate = gap.saturating_sub(PROMOTE_GAP_TOLERANCE);
             let due = self
                 .last_promoted
-                .map_or(true, |last| now.duration_since(last) >= gate);
+                .is_none_or(|last| now.duration_since(last) >= gate);
             if due {
                 self.last_promoted = Some(now);
                 self.promoted_since_tick += 1;
@@ -937,12 +937,14 @@ fn unix_millis() -> u128 {
         .unwrap_or_default()
 }
 
-/// Wraps BGRA bytes into GPUI's render image; the byte order matches GPUI's
-/// BGRA render format (Skia N32), so no channel swap is needed.
-fn to_render_image(frame: BgraFrame) -> RenderImage {
+/// Converts the decoded NV12 to BGRA and wraps it into GPUI's render image.
+/// The conversion runs here, once per *promoted* frame: frames the throttle
+/// skips are never paid for, and the byte order matches GPUI's BGRA render
+/// format (Skia N32), so no channel swap is needed after YUV→RGB.
+fn to_render_image(frame: Nv12Frame) -> RenderImage {
     let width = frame.width.max(1);
     let height = frame.height.max(1);
-    let mut pixels = frame.bgra;
+    let mut pixels = frame.to_bgra();
     pixels.resize((width as usize) * (height as usize) * 4, 0);
     let buffer = image::ImageBuffer::from_raw(width, height, pixels)
         .unwrap_or_else(|| image::ImageBuffer::new(width, height));

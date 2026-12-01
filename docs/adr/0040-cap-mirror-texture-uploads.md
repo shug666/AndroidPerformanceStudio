@@ -80,3 +80,25 @@ silently disabled hardware decode and produced zero frames from the live
 pipe; and without `hwaccel_output_format` the decoder auto-downloads each
 frame to system NV12 right after the GPU decode, which is what keeps the
 existing `pix_fmt bgra` output working unchanged.
+
+## Update (2026-12-01, second): the pipe carries NV12 and conversion happens per displayed frame
+
+The pipe still carried 9.2 MB of BGRA per frame while the hardware decode
+output was NV12 - four times the bytes the picture needs, with the BGRA
+conversion paid for every *decoded* frame inside ffmpeg even though the mirror
+only *shows* the newest one (the throttle skips the rest).
+
+The decoder now emits `Nv12Frame` (argv output `pix_fmt nv12`, drain threshold
+`w*h*3/2`), the frame channel carries NV12, and `aps-app` converts to BGRA at
+promotion only, via `yuvutils-rs` (`yuv_nv12_to_bgra`, limited range, BT.709 -
+validated against ffmpeg's swscale on a real capture: max channel delta 4,
+mean 0.775, i.e. rounding). Per-frame ffmpeg CPU dropped 10.9 -> 3.4 ms; the
+pipe carries 43 instead of 113 MB/s at the same cadence.
+
+Two follow-ups this creates: the color matrix is hard-coded BT.709 because
+that is what modern Android display capture signals and what swscale honored -
+a stream signaling BT.601 will show a slight shift until the SPS VUI is parsed
+dynamically; and the conversion now runs inside the app process per displayed
+frame (~3 ms at 1280x800), which is fine on the UI thread only because
+yuvutils is SIMD - if it ever shows up in traces, move it to the frame pump's
+background executor.
