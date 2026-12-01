@@ -63,6 +63,18 @@ pub const FFMPEG_EXECUTABLE_ENV: &str = "FFMPEG_EXECUTABLE";
 const DEFAULT_FRAME_WAIT: Duration = Duration::from_millis(4);
 /// Poll interval while waiting for a frame.
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// Access Unit Delimiter NAL (start code + type 9, primary_pic_type = 7 =
+/// "any slice types"), appended to every payload fed to ffmpeg.
+///
+/// The CLI's H.264 parser ends a frame only when it sees the first NAL of the
+/// *next* one, so it always held the newest access unit - roughly one frame
+/// (33 ms at 30 fps) of constant picture lag, and a still screen that never
+/// painted until the session begged for a keyframe. The scrcpy wire protocol
+/// already delivers one complete access unit per packet, so terminating each
+/// one with an AUD lets the parser flush the frame immediately; scrcpy's own
+/// in-process decoder never had this hold. The MP4 recorder is unaffected: it
+/// tees the payload before this injection.
+const ACCESS_UNIT_DELIMITER: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
 /// stdout read chunk.
 const READ_CHUNK: usize = 64 * 1024;
 /// Backpressure cap on buffered (undrained) output; beyond it the reader
@@ -123,6 +135,50 @@ pub struct BgraFrame {
     pub bgra: Vec<u8>,
     pub width: u32,
     pub height: u32,
+}
+
+/// Whether `payload` already ends with an AUD NAL (some encoders emit them;
+/// appending a second one would start an empty access unit).
+
+#[cfg(test)]
+mod aud_tests {
+    use super::*;
+
+    /// Payloads already carrying an AUD are left untouched; everything else
+    /// gets one appended exactly once.
+    #[test]
+    fn aud_detection_covers_the_common_forms() {
+        let plain = vec![0x65; 32]; // an IDR slice, no AUD
+        assert!(!ends_with_aud(&plain));
+        assert_eq!(plain.len(), 32);
+
+        for aud in [
+            &ACCESS_UNIT_DELIMITER[..],
+            &[0x00, 0x00, 0x00, 0x01, 0x09, 0x10][..],
+            &[0x00, 0x00, 0x01, 0x09, 0xF0][..],
+        ] {
+            let mut payload = plain.clone();
+            payload.extend_from_slice(aud);
+            assert!(ends_with_aud(&payload), "variant {aud:?}");
+        }
+
+        // A slice payload that merely contains AUD-like bytes elsewhere is not
+        // mistaken for a trailing one.
+        let embedded = {
+            let mut v = ACCESS_UNIT_DELIMITER.to_vec();
+            v.extend_from_slice(&[0x41; 8]); // a non-IDR slice after the AUD
+            v
+        };
+        assert!(!ends_with_aud(&embedded));
+    }
+}
+
+/// Whether `payload` already ends with an AUD NAL (some encoders emit them;
+/// appending a second one would start an empty access unit).
+fn ends_with_aud(payload: &[u8]) -> bool {
+    payload.ends_with(ACCESS_UNIT_DELIMITER)
+        || payload.ends_with(&[0x00, 0x00, 0x00, 0x01, 0x09, 0x10])
+        || payload.ends_with(&[0x00, 0x00, 0x01, 0x09, 0xF0])
 }
 
 /// Decoder interface mirroring spec §5.2 (`ScreencastFrameDecoder`). The
@@ -338,13 +394,20 @@ impl FrameDecoder for FfmpegCliDecoder {
         let process = self.active_process()?;
         if !payload.is_empty() {
             stats.packets.fetch_add(1, Ordering::Relaxed);
-            if let Some(stdin) = process.stdin.as_mut()
-                && let Err(error) = stdin.write_all(payload).and_then(|_| stdin.flush())
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    format!("ffmpeg decoder stdin write failed: {error}"),
-                ));
+            if let Some(stdin) = process.stdin.as_mut() {
+                let write = |stdin: &mut std::process::ChildStdin| {
+                    stdin.write_all(payload)?;
+                    if !ends_with_aud(payload) {
+                        stdin.write_all(ACCESS_UNIT_DELIMITER)?;
+                    }
+                    stdin.flush()
+                };
+                if let Err(error) = write(stdin) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        format!("ffmpeg decoder stdin write failed: {error}"),
+                    ));
+                }
             }
         }
         // Opportunistic wait only: the frame released by this access unit is
