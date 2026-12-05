@@ -23,14 +23,11 @@ data_sources: {
     }
 }
 unique_session_name: "my_custom_session"
-# Verbose WM, input, layers and transactions can be expensive and sensitive.
+# WM uses producer defaults for compatibility with older Perfetto parsers.
+# WM, input, layers and transactions can be expensive and sensitive.
 data_sources: {
     config {
         name: "android.windowmanager"
-        windowmanager_config: {
-            log_level: LOG_LEVEL_VERBOSE
-            log_frequency: LOG_FREQUENCY_TRANSACTION
-        }
     }
 }
 data_sources: {
@@ -133,22 +130,6 @@ data_sources {
             shmem_size_bytes: 8388608
             block_client: true
             all_heaps: false
-        }
-    }
-}
-# Repeated Java heap graphs / smaps can pause and expose selected processes.
-data_sources {
-    config {
-        name: "android.java_hprof"
-        java_hprof_config {
-            process_cmdline: "system_server"
-            process_cmdline: "com.android.systemui"
-            process_cmdline: "com.tcl.android.launcher"
-            dump_smaps: true
-            continuous_dump_config {
-                dump_phase_ms: 1000
-                dump_interval_ms: 1000
-            }
         }
     }
 }

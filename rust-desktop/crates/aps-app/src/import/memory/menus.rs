@@ -30,18 +30,21 @@ pub(super) fn default_comparison_pair(
     Some((newest_inactive, active))
 }
 
-/// Memory view modes in menu order. The shared import menu command carries the
-/// index so the command enum does not have to expose this module's type.
+/// Memory view modes in menu order. Keep old indices stable.
+fn memory_menu_modes() -> impl Iterator<Item = MemoryViewMode> {
+    MemoryViewMode::PRIMARY.into_iter().chain([
+        MemoryViewMode::LeakAnalysis,
+        MemoryViewMode::BitmapDump,
+        MemoryViewMode::NativeHeap,
+        MemoryViewMode::SampledArt,
+        MemoryViewMode::LiveCompare,
+        MemoryViewMode::Diagnosis,
+        MemoryViewMode::History,
+    ])
+}
+
 pub(crate) fn memory_view_mode(index: u8) -> Option<MemoryViewMode> {
-    MemoryViewMode::PRIMARY
-        .into_iter()
-        .chain([
-            MemoryViewMode::LeakAnalysis,
-            MemoryViewMode::BitmapDump,
-            MemoryViewMode::NativeHeap,
-            MemoryViewMode::SampledArt,
-        ])
-        .nth(index as usize)
+    memory_menu_modes().nth(index as usize)
 }
 
 impl ImportWorkspace {
@@ -93,72 +96,70 @@ impl ImportWorkspace {
         let diff = self.memory_export_enabled(MemoryExportKind::DiffCsv);
         let snapshot_json = self.memory_export_enabled(MemoryExportKind::SnapshotJson);
         let report = self.memory_export_enabled(MemoryExportKind::InvestigationReport);
-        let file = file
+        let file = file.separator().export_submenu(|menu| {
+            menu.item_when(
+                raw,
+                TextKey::MemoryAppExportRawHprof,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::RawHprof),
+            )
+            .item_when(
+                standard,
+                TextKey::MemoryAppExportStandardHprof,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::StandardHprof),
+            )
+            .item_when(
+                self.advanced_memory_export_enabled(AdvancedMemoryKind::Native),
+                TextKey::MemoryAppExportNativeHeapTrace,
+                ImportMenuCommand::MemoryExportAdvanced(AdvancedMemoryKind::Native),
+            )
+            .item_when(
+                self.advanced_memory_export_enabled(AdvancedMemoryKind::Art),
+                TextKey::MemoryAppExportSampledArtTrace,
+                ImportMenuCommand::MemoryExportAdvanced(AdvancedMemoryKind::Art),
+            )
             .separator()
-            .submenu(TextKey::ShellMenuExport, true, |menu| {
-                menu.item_when(
-                    raw,
-                    TextKey::MemoryAppExportRawHprof,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::RawHprof),
-                )
-                .item_when(
-                    standard,
-                    TextKey::MemoryAppExportStandardHprof,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::StandardHprof),
-                )
-                .item_when(
-                    self.advanced_memory_export_enabled(AdvancedMemoryKind::Native),
-                    TextKey::MemoryAppExportNativeHeapTrace,
-                    ImportMenuCommand::MemoryExportAdvanced(AdvancedMemoryKind::Native),
-                )
-                .item_when(
-                    self.advanced_memory_export_enabled(AdvancedMemoryKind::Art),
-                    TextKey::MemoryAppExportSampledArtTrace,
-                    ImportMenuCommand::MemoryExportAdvanced(AdvancedMemoryKind::Art),
-                )
-                .separator()
-                .item_when(
-                    histogram,
-                    TextKey::MemoryAppExportCsv,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::HistogramCsv),
-                )
-                .item_when(
-                    instances,
-                    TextKey::MemoryAppExportClassInstances,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::ClassInstancesCsv),
-                )
-                .item_when(
-                    object,
-                    TextKey::MemoryAppExportObjectInvestigation,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::ObjectInvestigationJson),
-                )
-                .item_when(
-                    diff,
-                    TextKey::MemoryAppExportDiff,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::DiffCsv),
-                )
-                .item_when(
-                    snapshot_json,
-                    TextKey::MemoryAppExportSnapshotJson,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::SnapshotJson),
-                )
-                .item_when(
-                    report,
-                    TextKey::MemoryAppExportInvestigationReport,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::InvestigationReport),
-                )
-                .separator()
-                .item_when(
-                    self.advanced_memory_export_enabled(AdvancedMemoryKind::Bitmap),
-                    TextKey::MemoryAppExportBitmapDump,
-                    ImportMenuCommand::MemoryExportAdvanced(AdvancedMemoryKind::Bitmap),
-                )
-                .item_when(
-                    bitmap_comparison,
-                    TextKey::MemoryAppExportBitmapComparison,
-                    ImportMenuCommand::MemoryExport(MemoryExportKind::BitmapComparison),
-                )
-            });
+            .item_when(
+                histogram,
+                TextKey::MemoryAppExportCsv,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::HistogramCsv),
+            )
+            .item_when(
+                instances,
+                TextKey::MemoryAppExportClassInstances,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::ClassInstancesCsv),
+            )
+            .item_when(
+                object,
+                TextKey::MemoryAppExportObjectInvestigation,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::ObjectInvestigationJson),
+            )
+            .item_when(
+                diff,
+                TextKey::MemoryAppExportDiff,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::DiffCsv),
+            )
+            .item_when(
+                snapshot_json,
+                TextKey::MemoryAppExportSnapshotJson,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::SnapshotJson),
+            )
+            .item_when(
+                report,
+                TextKey::MemoryAppExportInvestigationReport,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::InvestigationReport),
+            )
+            .separator()
+            .item_when(
+                self.advanced_memory_export_enabled(AdvancedMemoryKind::Bitmap),
+                TextKey::MemoryAppExportBitmapDump,
+                ImportMenuCommand::MemoryExportAdvanced(AdvancedMemoryKind::Bitmap),
+            )
+            .item_when(
+                bitmap_comparison,
+                TextKey::MemoryAppExportBitmapComparison,
+                ImportMenuCommand::MemoryExport(MemoryExportKind::BitmapComparison),
+            )
+        });
         // Open snapshot tabs stay real Rust functionality, so they keep their
         // place after Compose's File rows instead of disappearing.
         let mut file = file;
@@ -182,16 +183,7 @@ impl ImportWorkspace {
             }
         }
         let mut view = MenuGroup::new(TextKey::ShellMenuView);
-        for (index, mode) in MemoryViewMode::PRIMARY
-            .into_iter()
-            .chain([
-                MemoryViewMode::LeakAnalysis,
-                MemoryViewMode::BitmapDump,
-                MemoryViewMode::NativeHeap,
-                MemoryViewMode::SampledArt,
-            ])
-            .enumerate()
-        {
+        for (index, mode) in memory_menu_modes().enumerate() {
             view = view.check(
                 mode.label(),
                 current == mode,

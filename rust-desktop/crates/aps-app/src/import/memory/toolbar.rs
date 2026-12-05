@@ -1,7 +1,7 @@
 //! Memory Profiler toolbar, snapshot tabs, evidence popover and status bar.
 //!
-//! Layout mirrors the Compose MemoryProfilerMainPage: capture actions and view
-//! modes in a 40 dp command bar, a 32 dp snapshot tab row and the operation status bar.
+//! The command bar groups live capture and comparison, HPROF views, and
+//! specialized analysis. Snapshot tabs and operation status are separate rows.
 use super::super::*;
 use super::ImportWorkspace;
 use super::state::MemoryViewMode;
@@ -18,7 +18,19 @@ impl ImportWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let language = self.language;
-        let loaded = self.memory_state.snapshot.is_some();
+        let group_divider = || {
+            div()
+                .w(px(8.))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(studio::metrics::HAIRLINE))
+                        .h(px(20.))
+                        .bg(colors.border),
+                )
+        };
         let mut row = div()
             .id("memory-profiler-toolbar")
             .h(px(40.))
@@ -29,16 +41,7 @@ impl ImportWorkspace {
             .px(px(8.))
             .bg(colors.toolbar)
             .overflow_x_scrollbar()
-            .child(
-                toolbar_button(
-                    "memory-import-hprof",
-                    language.text(TextKey::MemoryPageImportHprof),
-                    self.can_open_home_artifact(),
-                    false,
-                    colors,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.pick(cx))),
-            )
+            // Live capture and comparison. HPROF import stays in the File menu.
             .child(
                 toolbar_button(
                     "memory-dump-heap",
@@ -52,28 +55,31 @@ impl ImportWorkspace {
             )
             .child(
                 toolbar_button(
-                    "memory-record-art-samples",
-                    language.text(TextKey::MemoryAppRecordSampledArt),
-                    self.advanced_memory_ready(),
-                    false,
+                    "memory-live-compare",
+                    language.text(MemoryViewMode::LiveCompare.label()),
+                    true,
+                    self.memory_state.view_mode == MemoryViewMode::LiveCompare,
                     colors,
                 )
-                .tooltip(self.memory_capture_tooltip())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.capture_advanced_memory(super::advanced::AdvancedMemoryKind::Art, cx)
+                    this.memory_set_view_mode(MemoryViewMode::LiveCompare, cx)
                 })),
             )
             .child(
                 toolbar_button(
-                    "memory-inject-agent",
-                    language.text(TextKey::MemoryAppInjectLeakCanaryAgent),
-                    false,
-                    false,
+                    "memory-diagnosis",
+                    language.text(MemoryViewMode::Diagnosis.label()),
+                    true,
+                    self.memory_state.view_mode == MemoryViewMode::Diagnosis,
                     colors,
                 )
-                .tooltip(language.text(TextKey::MemoryPageCaptureUnavailable)),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.memory_set_view_mode(MemoryViewMode::Diagnosis, cx)
+                })),
             )
-            .child(div().w(px(8.)).flex_shrink_0());
+            .child(group_divider());
+
+        // HPROF views.
         let current = self.memory_state.view_mode;
         for mode in MemoryViewMode::PRIMARY {
             row = row.child(
@@ -87,30 +93,61 @@ impl ImportWorkspace {
                 .on_click(cx.listener(move |this, _, _, cx| this.memory_set_view_mode(mode, cx))),
             );
         }
-        for mode in [
-            MemoryViewMode::BitmapDump,
-            MemoryViewMode::NativeHeap,
-            MemoryViewMode::SampledArt,
-            MemoryViewMode::LeakAnalysis,
-        ] {
-            let enabled = match mode {
-                MemoryViewMode::BitmapDump | MemoryViewMode::NativeHeap => true,
-                MemoryViewMode::SampledArt => true,
-                MemoryViewMode::LeakAnalysis => loaded,
-                _ => loaded,
-            };
-            row = row.child(
+
+        let aux_view = |mode: MemoryViewMode, enabled| {
+            toolbar_button(
+                ("memory-aux-view", mode as usize),
+                language.text(mode.label()),
+                enabled,
+                current == mode
+                    && (mode != MemoryViewMode::LeakAnalysis || !self.memory_live_agent.selected),
+                colors,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if mode == MemoryViewMode::LeakAnalysis && this.memory_live_agent.selected {
+                    this.stop_memory_live_agent(cx);
+                    this.memory_live_agent.selected = false;
+                    cx.notify();
+                }
+                this.memory_set_view_mode(mode, cx);
+            }))
+        };
+        // Keep the ART recording action beside its results view, and Agent
+        // beside the offline leak analysis view.
+        row.child(group_divider())
+            .child(aux_view(MemoryViewMode::BitmapDump, true))
+            .child(aux_view(MemoryViewMode::NativeHeap, true))
+            .child(
                 toolbar_button(
-                    ("memory-aux-view", mode as usize),
-                    language.text(mode.label()),
-                    enabled,
-                    current == mode,
+                    "memory-record-art-samples",
+                    language.text(TextKey::MemoryAppRecordSampledArt),
+                    self.advanced_memory_ready(),
+                    false,
                     colors,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.memory_set_view_mode(mode, cx))),
-            );
-        }
-        row = row
+                .tooltip(self.memory_capture_tooltip())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.capture_advanced_memory(super::advanced::AdvancedMemoryKind::Art, cx)
+                })),
+            )
+            .child(aux_view(MemoryViewMode::SampledArt, true))
+            .child(aux_view(MemoryViewMode::LeakAnalysis, true))
+            .child(
+                toolbar_button(
+                    "memory-live-agent",
+                    if language.resolved() == aps_ui_foundation::Language::SimplifiedChinese {
+                        "实时 Agent"
+                    } else {
+                        "Live Agent"
+                    },
+                    true,
+                    self.memory_state.view_mode == MemoryViewMode::LeakAnalysis
+                        && self.memory_live_agent.selected,
+                    colors,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.select_memory_live_agent(cx))),
+            )
+            .child(aux_view(MemoryViewMode::History, true))
             .child(div().flex_1())
             .child(
                 toolbar_button(
@@ -131,8 +168,8 @@ impl ImportWorkspace {
                     colors,
                 )
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(crate::evidence::AnalysisRequested))),
-            );
-        row.into_any_element()
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_memory_snapshot_tabs(
@@ -460,6 +497,41 @@ mod tests {
     use super::evidence_lines;
     use aps_memory::MemorySnapshot;
     use aps_ui_foundation::Language;
+
+    #[test]
+    fn toolbar_groups_workflows_without_a_direct_hprof_import_button() {
+        let (_, toolbar) = include_str!("toolbar.rs")
+            .split_once("fn render_memory_toolbar(")
+            .unwrap();
+        let (mut toolbar, _) = toolbar
+            .split_once("fn render_memory_snapshot_tabs(")
+            .unwrap();
+        assert!(!toolbar.contains("MemoryPageImportHprof"));
+        assert!(!toolbar.contains("this.pick(cx)"));
+        assert_eq!(toolbar.matches(".child(group_divider())").count(), 2);
+        for item in [
+            "\"memory-dump-heap\"",
+            "\"memory-live-compare\"",
+            "\"memory-diagnosis\"",
+            ".child(group_divider())",
+            "MemoryViewMode::PRIMARY",
+            ".child(group_divider())",
+            "aux_view(MemoryViewMode::BitmapDump",
+            "aux_view(MemoryViewMode::NativeHeap",
+            "\"memory-record-art-samples\"",
+            "aux_view(MemoryViewMode::SampledArt",
+            "aux_view(MemoryViewMode::LeakAnalysis",
+            "\"memory-live-agent\"",
+            "aux_view(MemoryViewMode::History",
+            "\"memory-mapping\"",
+            "\"memory-run-ai-analysis\"",
+        ] {
+            toolbar = toolbar
+                .split_once(item)
+                .unwrap_or_else(|| panic!("missing or out-of-order button: {item}"))
+                .1;
+        }
+    }
 
     #[test]
     fn evidence_keeps_all_warnings_and_mapping_status() {

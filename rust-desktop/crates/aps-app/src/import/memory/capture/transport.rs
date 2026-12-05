@@ -18,15 +18,18 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub(in crate::import::memory) mod diagnosis;
+pub(in crate::import::memory) mod live_agent;
 mod trace;
-pub(in crate::import::memory) use trace::{CapturedTrace, capture_trace};
+pub(in crate::import::memory) use trace::{CapturedTrace, capture_impact_trace, capture_trace};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -38,6 +41,38 @@ const DIAGNOSTIC_LIMIT: usize = 512;
 const HPROF_HEADER_BYTES: usize = 31;
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::import::memory) enum BitmapCapturePhase {
+    #[default]
+    Dumping,
+    Transferring,
+    Extracting,
+}
+
+#[derive(Clone, Default)]
+pub(in crate::import::memory) struct BitmapCaptureProgress(Arc<AtomicU8>);
+
+impl BitmapCaptureProgress {
+    pub(in crate::import::memory) fn phase(&self) -> BitmapCapturePhase {
+        match self.0.load(Ordering::Acquire) {
+            1 => BitmapCapturePhase::Transferring,
+            2 => BitmapCapturePhase::Extracting,
+            _ => BitmapCapturePhase::Dumping,
+        }
+    }
+
+    pub(in crate::import::memory) fn set(&self, phase: BitmapCapturePhase) {
+        self.0.store(
+            match phase {
+                BitmapCapturePhase::Dumping => 0,
+                BitmapCapturePhase::Transferring => 1,
+                BitmapCapturePhase::Extracting => 2,
+            },
+            Ordering::Release,
+        );
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::import::memory) struct HeapCaptureTarget {
@@ -63,6 +98,9 @@ pub(in crate::import::memory) struct CapturedHeap {
     pub target: HeapCaptureTarget,
     pub boot_id: String,
     pub start_ticks: u64,
+    pub dump_started: Instant,
+    pub dump_finished: Instant,
+    pub apk_digests: Option<Vec<String>>,
     /// Java-SE-compatible copy produced by the host `hprof-conv`, when available.
     pub converted: Option<PathBuf>,
     /// "missing" or "failed"; the raw Android HPROF remains the analysis source.
@@ -89,14 +127,26 @@ pub(in crate::import::memory) fn capture_heap(
     capture_with(&executor, &executable, target, root, cancel)
 }
 
+pub(in crate::import::memory) fn capture_diagnosis_heap(
+    target: &HeapCaptureTarget,
+    root: &Path,
+    expected: (&str, u64),
+    cancel: &CancellationToken,
+) -> Result<CapturedHeap, String> {
+    let probe = diagnosis::DiagnosisProbe::open(target.clone(), root, cancel)?;
+    probe.capture(root, expected, cancel)
+}
+
 /// API 35's bitmap extension is a different evidence source from ordinary
 /// HPROF bitmap instances. Its PNGs are extracted by the isolated worker.
-pub(in crate::import::memory) fn capture_bitmap_heap(
+pub(in crate::import::memory) fn capture_bitmap_heap_with_progress(
     target: &HeapCaptureTarget,
     root: &Path,
     cancel: &CancellationToken,
+    progress: &BitmapCaptureProgress,
 ) -> Result<CapturedHeap, String> {
     validate_target(target, root)?;
+    check_cancelled(cancel)?;
     let location = AdbLocator::new().locate(None).map_err(|e| e.to_string())?;
     let executable = location.executable.clone();
     let executor = AndroidExecutor {
@@ -120,7 +170,15 @@ pub(in crate::import::memory) fn capture_bitmap_heap(
     {
         return Err("Bitmap image dump requires Android API 35 or newer; ordinary HPROF findings do not contain PNG images.".into());
     }
-    capture_with_options(&executor, &executable, target, root, cancel, true)
+    capture_with_options(
+        &executor,
+        &executable,
+        target,
+        root,
+        cancel,
+        true,
+        Some(progress),
+    )
 }
 
 // Discovery uses the shared client's package/process semantics; the command
@@ -178,7 +236,7 @@ fn capture_with(
     root: &Path,
     cancel: &CancellationToken,
 ) -> Result<CapturedHeap, String> {
-    capture_with_options(executor, executable, target, root, cancel, false)
+    capture_with_options(executor, executable, target, root, cancel, false, None)
 }
 
 fn capture_with_options(
@@ -188,6 +246,22 @@ fn capture_with_options(
     root: &Path,
     cancel: &CancellationToken,
     bitmap: bool,
+    progress: Option<&BitmapCaptureProgress>,
+) -> Result<CapturedHeap, String> {
+    capture_with_identity(
+        executor, executable, target, root, cancel, bitmap, progress, None,
+    )
+}
+
+fn capture_with_identity(
+    executor: &impl HeapExecutor,
+    executable: &Path,
+    target: &HeapCaptureTarget,
+    root: &Path,
+    cancel: &CancellationToken,
+    bitmap: bool,
+    progress: Option<&BitmapCaptureProgress>,
+    expected: Option<&ProcessIdentity>,
 ) -> Result<CapturedHeap, String> {
     validate_target(target, root)?;
     check_cancelled(cancel)?;
@@ -203,6 +277,9 @@ fn capture_with_options(
     // Bracket descriptor discovery with process-instance observations. A PID
     // alone, or a matching package/process name, is not a durable identity.
     let frozen = read_identity(executor, executable, target, cancel)?;
+    if expected.is_some_and(|expected| expected != &frozen) {
+        return Err("The diagnostic process restarted before heap capture.".into());
+    }
     let snapshot = executor.target_snapshot(&target.serial, cancel)?;
     verify_descriptor(target, &snapshot)?;
     check_cancelled(cancel)?;
@@ -237,6 +314,8 @@ fn capture_with_options(
         path: remote_path,
         active: true,
     };
+    let mut dump_started = Instant::now();
+    let mut dump_finished = dump_started;
     let result = (|| {
         let dump = if bitmap {
             request(executable, &target.serial, DUMP_TIMEOUT)
@@ -246,14 +325,19 @@ fn capture_with_options(
         } else {
             dump_request(executable, target, &remote.path)
         };
+        dump_started = Instant::now();
         run_checked(executor, &dump, cancel, "Dump the selected process heap")?;
         verify_identity(executor, executable, target, &frozen, cancel)?;
         let before = remote_metadata(executor, executable, target, &remote.path, cancel)?;
+        dump_finished = Instant::now();
         verify_identity(executor, executable, target, &frozen, cancel)?;
         // `adb pull` may replace the destination inode instead of writing
         // through the placeholder. Reserve the path for the transfer, but do
         // not retain a handle to the placeholder across the pull.
         drop(create_local_file(&path)?);
+        if let Some(progress) = progress {
+            progress.set(BitmapCapturePhase::Transferring);
+        }
         let pull = request(executable, &target.serial, PULL_TIMEOUT)
             .args(["pull", &remote.path])
             .arg(&path);
@@ -284,6 +368,9 @@ fn capture_with_options(
         target: target.clone(),
         boot_id: frozen.boot_id,
         start_ticks: frozen.start_ticks,
+        dump_started,
+        dump_finished,
+        apk_digests: None,
         converted: None,
         conversion_warning: None,
         memory,
@@ -1320,6 +1407,16 @@ mod tests {
             Ok(_) => panic!("capture unexpectedly succeeded"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn bitmap_capture_progress_exposes_dump_transfer_and_extraction_phases() {
+        let progress = BitmapCaptureProgress::default();
+        assert_eq!(progress.phase(), BitmapCapturePhase::Dumping);
+        progress.set(BitmapCapturePhase::Transferring);
+        assert_eq!(progress.phase(), BitmapCapturePhase::Transferring);
+        progress.set(BitmapCapturePhase::Extracting);
+        assert_eq!(progress.phase(), BitmapCapturePhase::Extracting);
     }
 
     #[test]

@@ -4,9 +4,9 @@
 //! - PerfettoCaptureConfig.kt (templates, probe groups, probes, capabilities,
 //!   config, state, device) and PerfettoConfigTextBuilder.kt;
 //! - PerfettoCapabilityDetector.kt (build properties + data source list);
-//! - PerfettoCaptureSession.kt (explicit device capture: push config, start
-//!   with perfetto --txt -c - -o ... --background-wait, pid, stop, pull,
-//!   device temp cleanup, automatic completion, artifact metadata).
+//! - PerfettoCaptureSession.kt (explicit device capture: push config, start,
+//!   stop, pull, cleanup, automatic completion, and artifact metadata).
+//! All templates use a common supervisor that retains the Perfetto exit status.
 //!
 //! Capture is explicit and device-selected: nothing here runs unless the user
 //! selects an online device and presses Start Capture. ADB commands are fixed
@@ -86,6 +86,10 @@ impl CaptureTemplate {
         Self::Custom,
     ];
 
+    pub(in crate::trace) fn requires_process_identity(self) -> bool {
+        matches!(self, Self::GfxPipeline | Self::InputLatency)
+    }
+
     pub(in crate::trace) fn label(self) -> TextKey {
         match self {
             Self::SystemOverview => TextKey::SystemOverview,
@@ -108,11 +112,6 @@ impl CaptureTemplate {
             Self::FullCapture => TextKey::FullCaptureDescription,
             Self::Custom => TextKey::CustomDescription,
         }
-    }
-
-    /// Broad captures expose the owned client without an all-sources barrier.
-    fn uses_supervised_launch(self) -> bool {
-        matches!(self, Self::FullCapture | Self::Custom)
     }
 
     /// Preset probes before device/target filtering; Custom starts empty.
@@ -147,17 +146,24 @@ impl CaptureTemplate {
             ]
             .into_iter()
             .collect(),
+            // Keep process/UID metadata for the system-wide scheduling tracks
+            // without enabling the ProcessStats probe's periodic memory polling.
             Self::GfxPipeline => [
                 CpuScheduling,
                 CpuFrequency,
                 GpuFrequency,
                 Atrace,
                 FrameTimeline,
+                ProcessThreadAssociation,
             ]
             .into_iter()
             .collect(),
-            Self::InputLatency => [CpuScheduling, Atrace].into_iter().collect(),
+            Self::InputLatency => [CpuScheduling, Atrace, ProcessThreadAssociation]
+                .into_iter()
+                .collect(),
             Self::MemoryProfile => [
+                CpuScheduling,
+                FilesystemIo,
                 NativeHeap,
                 KernelMeminfo,
                 Vmstat,
@@ -612,7 +618,21 @@ pub(in crate::trace) struct CaptureDevice {
 struct DataSource {
     name: &'static str,
     config: String,
+    target_buffer: Option<u32>,
 }
+
+// Full capture puts high-rate ftrace data in the primary ring buffer. Keep
+// process/package descriptors in a small non-overwriting buffer so their
+// one-time metadata remains available to Trace Processor.
+const PROCESS_METADATA_BUFFER: u32 = 1;
+const PROCESS_METADATA_BUFFER_SIZE_KB: u32 = 2_048;
+
+const MEMORY_PROFILE_RECLAIM_EVENTS: &[&str] = &[
+    "vmscan/mm_vmscan_direct_reclaim_begin",
+    "vmscan/mm_vmscan_direct_reclaim_end",
+    "vmscan/mm_vmscan_kswapd_wake",
+    "vmscan/mm_vmscan_kswapd_sleep",
+];
 
 const SYS_STATS_PROBES: [Probe; 4] = [
     Probe::CpuUsage,
@@ -655,6 +675,15 @@ fn build_config_text(config: &CaptureConfig) -> String {
                 .map(|event| (*event).to_owned())
         })
         .collect();
+    if config.template == CaptureTemplate::MemoryProfile
+        && probes.contains(&Probe::HighFrequencyMemory)
+    {
+        ftrace_events.extend(
+            MEMORY_PROFILE_RECLAIM_EVENTS
+                .iter()
+                .map(|event| (*event).into()),
+        );
+    }
     ftrace_events.extend(extra_ftrace_events);
     dedup_preserving_order(&mut ftrace_events);
 
@@ -708,13 +737,18 @@ fn build_config_text(config: &CaptureConfig) -> String {
     if probes.iter().any(|probe| SYS_STATS_PROBES.contains(probe)) {
         data_sources.push(system_stats_data_source(&probes));
     }
-    if probes
-        .iter()
-        .any(|probe| PROCESS_STATS_PROBES.contains(probe))
+    // These presets need process UIDs for package attribution, independently
+    // of the optional probes and without periodic memory polling.
+    if config.template.requires_process_identity()
+        || probes
+            .iter()
+            .any(|probe| PROCESS_STATS_PROBES.contains(probe))
     {
-        data_sources.push(process_stats_data_source(
-            probes.contains(&Probe::ProcessStats),
-        ));
+        let mut process_stats = process_stats_data_source(probes.contains(&Probe::ProcessStats));
+        if full_capture {
+            process_stats.target_buffer = Some(PROCESS_METADATA_BUFFER);
+        }
+        data_sources.push(process_stats);
     }
     let target = config
         .target_package
@@ -724,6 +758,7 @@ fn build_config_text(config: &CaptureConfig) -> String {
     data_sources.push(DataSource {
         name: "android.packages_list",
         config: String::new(),
+        target_buffer: (full_capture).then_some(PROCESS_METADATA_BUFFER),
     });
 
     compose_config(
@@ -746,6 +781,15 @@ fn compose_config(
     text.push_str(&format!("  size_kb: {buffer_size_kb}\n"));
     text.push_str("  fill_policy: RING_BUFFER\n");
     text.push_str("}\n");
+    if data_sources
+        .iter()
+        .any(|source| source.target_buffer == Some(PROCESS_METADATA_BUFFER))
+    {
+        text.push_str("buffers: {\n");
+        text.push_str(&format!("  size_kb: {PROCESS_METADATA_BUFFER_SIZE_KB}\n"));
+        text.push_str("  fill_policy: DISCARD\n");
+        text.push_str("}\n");
+    }
     text.push_str(&format!("duration_ms: {duration_ms}\n"));
     if let Some(flush) = flush_period_ms {
         text.push_str(&format!("flush_period_ms: {flush}\n"));
@@ -753,6 +797,9 @@ fn compose_config(
     for source in data_sources {
         text.push_str("data_sources: {\n  config {\n");
         text.push_str(&format!("    name: \"{}\"\n", source.name));
+        if let Some(target_buffer) = source.target_buffer {
+            text.push_str(&format!("    target_buffer: {target_buffer}\n"));
+        }
         for line in source.config.lines() {
             text.push_str("    ");
             text.push_str(line);
@@ -785,7 +832,11 @@ fn push_direct_data_sources(
         config: String,
     ) {
         if probes.contains(&probe) {
-            data_sources.push(DataSource { name, config });
+            data_sources.push(DataSource {
+                name,
+                config,
+                target_buffer: None,
+            });
         }
     }
     add_if(
@@ -881,6 +932,7 @@ fn ftrace_data_source(
     DataSource {
         name: "linux.ftrace",
         config,
+        target_buffer: None,
     }
 }
 
@@ -895,6 +947,7 @@ fn process_stats_data_source(poll_memory: bool) -> DataSource {
     DataSource {
         name: "linux.process_stats",
         config,
+        target_buffer: None,
     }
 }
 
@@ -916,6 +969,7 @@ fn system_stats_data_source(probes: &BTreeSet<Probe>) -> DataSource {
     DataSource {
         name: "linux.sys_stats",
         config,
+        target_buffer: None,
     }
 }
 
@@ -926,6 +980,7 @@ fn heap_profile_data_source(target_package: &str) -> DataSource {
             "heapprofd_config {{\n  sampling_interval_bytes: 4096\n  process_cmdline: \"{}\"\n}}\n",
             escape_proto_string(target_package)
         ),
+        target_buffer: None,
     }
 }
 
@@ -936,6 +991,7 @@ fn java_heap_dump_data_source(target_package: &str) -> DataSource {
             "java_hprof_config {{\n  process_cmdline: \"{}\"\n}}\n",
             escape_proto_string(target_package)
         ),
+        target_buffer: None,
     }
 }
 
@@ -953,6 +1009,7 @@ fn perf_sampling_data_source(target_package: Option<&str>) -> DataSource {
     DataSource {
         name: "linux.perf",
         config,
+        target_buffer: None,
     }
 }
 
@@ -1142,7 +1199,7 @@ fn parse_atrace_categories(output: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// First all-digit line of the perfetto --background-wait output.
+/// First all-digit line of the supervisor launch receipt.
 fn parse_perfetto_pid(output: &str) -> Option<u32> {
     for line in output.lines() {
         let trimmed = line.trim();
@@ -1288,40 +1345,46 @@ impl RemoteCapturePaths {
         }
     }
 
-    fn start_command(&self, template: CaptureTemplate) -> String {
-        if template.uses_supervised_launch() {
-            // Perfetto's own daemonization discards stderr and its final status.
-            // A shell supervisor retains both without an all-sources barrier.
-            // $! identifies the last pipeline process: the actual Perfetto PID.
-            // Pipe diagnostics to a shell-owned writer: SELinux denies direct
-            // Perfetto writes to shell_data_file, even through inherited FDs.
-            return format!(
-                r#"umask 077
+    fn start_command(&self) -> String {
+        // One supervisor for every template. Run Perfetto as the last pipeline
+        // process, replacing its subshell so $! remains the actual client PID.
+        // Pipe the config and diagnostics across the Perfetto SELinux boundary.
+        format!(
+            r#"umask 077
+if [ -e {trace} ] || [ -L {trace} ]; then
+    echo "refusing to overwrite existing trace: {trace}" >&2
+    exit 125
+fi
 nohup sh -c '
 trap "" HUP
 (
-cat {config} | sh -c "
-attempts=0
-while [ ! -f {pid}.accepted ] && [ ! -f {pid}.abort ] && [ \"\$attempts\" -lt 100 ]; do
-    sleep 0.05
-    attempts=\$((attempts + 1))
-done
-[ -f {pid}.accepted ] && [ ! -f {pid}.abort ] || exit 125
-exec perfetto --txt -c - -o {trace} --no-clobber
-" &
+cat "$1" | (
+    pid_file=$3
+    attempts=0
+    while [ ! -f "$pid_file.accepted" ] && [ ! -f "$pid_file.abort" ] && [ "$attempts" -lt 100 ]; do
+        sleep 0.05
+        attempts=$((attempts + 1))
+    done
+    [ -f "$pid_file.accepted" ] && [ ! -f "$pid_file.abort" ] || exit 125
+    if [ -e "$2" ] || [ -L "$2" ]; then
+        echo "refusing to overwrite existing trace: $2" >&2
+        exit 125
+    fi
+    exec perfetto --txt -c - -o "$2"
+) &
 pid=$!
-if ! printf "%s\n" "$pid" >{pid}; then : >{pid}.abort; fi
+if ! printf "%s\n" "$pid" >"$3"; then : >"$3.abort"; fi
 wait "$pid"
 result=$?
-printf "%s\n" "$result" >{exit_status}.tmp
-) 2>&1 | tail -c 8192 >{log}
+printf "%s\n" "$result" >"$5.tmp"
+) 2>&1 | tail -c 8192 >"$4"
 logger_status=$?
 if [ "$logger_status" -eq 0 ]; then
-    mv {exit_status}.tmp {exit_status}
+    mv "$5.tmp" "$5"
 else
-    printf "logger_failed:%s\n" "$logger_status" >{exit_status}
+    printf "logger_failed:%s\n" "$logger_status" >"$5"
 fi
-' </dev/null >>{log} 2>&1 &
+' aps-perfetto {config} {trace} {pid} {log} {exit_status} </dev/null >>{log} 2>&1 &
 attempts=0
 while [ "$attempts" -lt 50 ]; do
     if [ -f {pid} ] && [ -s {pid} ]; then break; fi
@@ -1334,16 +1397,11 @@ else
     : >{pid}.abort
     exit 1
 fi"#,
-                config = self.config,
-                trace = self.trace,
-                log = self.log,
-                pid = self.pid,
-                exit_status = self.exit_status,
-            );
-        }
-        format!(
-            "cat {} | perfetto --txt -c - -o {} --background-wait --no-clobber",
-            self.config, self.trace,
+            config = self.config,
+            trace = self.trace,
+            log = self.log,
+            pid = self.pid,
+            exit_status = self.exit_status,
         )
     }
 }
@@ -1361,32 +1419,17 @@ struct ActiveCapture {
     capability_query_failed: bool,
     automatic_delay: Option<Duration>,
     remote: RemoteCapturePaths,
-    startup_unconfirmed: bool,
     stop_confirmed: Arc<AtomicBool>,
     stop_signal_sent: Arc<AtomicBool>,
     manual_stop_requested: Arc<AtomicBool>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct CaptureStart {
-    pid: u32,
-    startup_unconfirmed: bool,
-}
-
-fn capture_start_result(
-    output: &ProcessOutput,
-    template: CaptureTemplate,
-) -> Result<CaptureStart, String> {
+fn capture_start_result(output: &ProcessOutput) -> Result<u32, String> {
     let pid = parse_perfetto_pid(&String::from_utf8_lossy(&output.stdout));
     if output.status.success() {
-        return pid
-            .map(|pid| CaptureStart {
-                pid,
-                startup_unconfirmed: template.uses_supervised_launch(),
-            })
-            .ok_or_else(|| {
-                "Perfetto started without returning a background process id".to_owned()
-            });
+        return pid.ok_or_else(|| {
+            "Perfetto started without returning a background process id".to_owned()
+        });
     }
     let error = perfetto_start_error(output);
     Err(match pid {
@@ -1468,19 +1511,10 @@ impl AdbRunner {
         Ok(())
     }
 
-    fn start_capture(&self, template: CaptureTemplate) -> Result<CaptureStart, String> {
-        let result = self
-            .shell(&self.remote.start_command(template), ADB_START_TIMEOUT)
-            .and_then(|output| capture_start_result(&output, template));
-        // Retain an accepted launch's PID before any further device probes.
-        // Broad-capture source readiness is not inferred from a launch result.
-        result.map_err(|error| {
-            if template.uses_supervised_launch() {
-                self.capture_failure(&error, template)
-            } else {
-                error
-            }
-        })
+    fn start_capture(&self) -> Result<u32, String> {
+        self.shell(&self.remote.start_command(), ADB_START_TIMEOUT)
+            .and_then(|output| capture_start_result(&output))
+            .map_err(|error| self.capture_failure(&error))
     }
 
     fn device_info(&self) -> (String, u32) {
@@ -1620,26 +1654,24 @@ impl AdbRunner {
         Err("The Perfetto process exited without a confirmed exit status".to_owned())
     }
 
-    fn capture_failure(&self, error: &str, template: CaptureTemplate) -> String {
+    fn capture_failure(&self, error: &str) -> String {
         let mut message = error.to_owned();
-        if template.uses_supervised_launch() {
-            let command = format!("tail -c 8192 {}", self.remote.log);
-            match self.shell(&command, ADB_SHORT_TIMEOUT) {
-                Ok(output) if output.status.success() => {
-                    let detail = diagnostic_text(&output.stdout, 2048);
-                    if !detail.is_empty() {
-                        message.push_str(&format!(". Perfetto diagnostics: {detail}"));
-                    } else {
-                        message.push_str(". Perfetto produced no diagnostic output");
-                    }
+        let command = format!("tail -c 8192 {}", self.remote.log);
+        match self.shell(&command, ADB_SHORT_TIMEOUT) {
+            Ok(output) if output.status.success() => {
+                let detail = diagnostic_text(&output.stdout, 2048);
+                if !detail.is_empty() {
+                    message.push_str(&format!(". Perfetto diagnostics: {detail}"));
+                } else {
+                    message.push_str(". Perfetto produced no diagnostic output");
                 }
-                _ => message.push_str(". Perfetto diagnostics could not be read"),
             }
-            message.push_str(&format!(
-                ". Retained device config {}, PID {}, log {}, exit status {}",
-                self.remote.config, self.remote.pid, self.remote.log, self.remote.exit_status,
-            ));
+            _ => message.push_str(". Perfetto diagnostics could not be read"),
         }
+        message.push_str(&format!(
+            ". Retained device config {}, PID {}, log {}, exit status {}",
+            self.remote.config, self.remote.pid, self.remote.log, self.remote.exit_status,
+        ));
         message.push_str(&format!(
             ". Device cleanup was skipped; the recovery path is {} on device {}",
             self.remote.trace, self.serial,
@@ -1704,11 +1736,14 @@ fn diagnostic_text(output: &[u8], limit: usize) -> String {
         .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>()
         .join(" | ");
-    let skip = text.chars().count().saturating_sub(limit);
-    if skip > 0 {
+    let length = text.chars().count();
+    if length > limit {
+        // CLI argument errors precede usage; runtime failures often come last.
+        let tail_length = limit / 2;
         format!(
-            "[truncated] {}",
-            text.chars().skip(skip).collect::<String>()
+            "{} [truncated] {}",
+            text.chars().take(limit - tail_length).collect::<String>(),
+            text.chars().skip(length - tail_length).collect::<String>()
         )
     } else {
         text
@@ -1869,19 +1904,14 @@ fn capture_start_blocking(
         adb.push_config(&host_config)?;
         let started_unix_ms = unix_ms();
         let start_requested = std::time::Instant::now();
-        let started = adb.start_capture(config.template)?;
-        let automatic_delay = automatic_completion_delay(&config).map(|delay| {
-            if started.startup_unconfirmed {
-                delay.saturating_sub(start_requested.elapsed())
-            } else {
-                delay
-            }
-        });
+        let pid = adb.start_capture()?;
+        let automatic_delay = automatic_completion_delay(&config)
+            .map(|delay| delay.saturating_sub(start_requested.elapsed()));
         let (device_model, android_sdk) = adb.device_info();
         Ok(ActiveCapture {
             executable: adb.executable.clone(),
             serial,
-            pid: started.pid,
+            pid,
             config: config.clone(),
             started_unix_ms,
             device_model,
@@ -1889,7 +1919,6 @@ fn capture_start_blocking(
             capability_query_failed,
             automatic_delay,
             remote: adb.remote.clone(),
-            startup_unconfirmed: started.startup_unconfirmed,
             stop_confirmed: Arc::new(AtomicBool::new(false)),
             stop_signal_sent: Arc::new(AtomicBool::new(false)),
             manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -1930,12 +1959,9 @@ fn confirm_capture_stopped(
             active.stop_confirmed.store(true, Ordering::Release);
             return Ok(());
         }
-        if active.config.template.uses_supervised_launch() {
-            return Err(
-                "Capture is still running; automatic completion did not send a stop signal"
-                    .to_owned(),
-            );
-        }
+        return Err(
+            "Capture is still running; automatic completion did not send a stop signal".to_owned(),
+        );
     }
     // Mark before invoking ADB. On transport failure delivery is unknown, so
     // retries must observe this same session rather than risk a second signal.
@@ -1967,24 +1993,18 @@ fn complete_capture_blocking(
         request_remote_stop,
         REMOTE_GRACEFUL_STOP_TIMEOUT,
     );
-    stopped.map_err(|error: String| adb.capture_failure(&error, active.config.template))?;
-    if active.config.template.uses_supervised_launch() {
-        adb.confirm_supervised_exit()
-            .map_err(|error| adb.capture_failure(&error, active.config.template))?;
-    }
+    stopped.map_err(|error| adb.capture_failure(&error))?;
+    adb.confirm_supervised_exit()
+        .map_err(|error| adb.capture_failure(&error))?;
 
     let captures_dir = data_dir.join(CAPTURE_CONFIG_PATH_SEGMENT);
-    std::fs::create_dir_all(&captures_dir).map_err(|_| {
-        adb.capture_failure(
-            "The capture artifact directory is unavailable",
-            active.config.template,
-        )
-    })?;
+    std::fs::create_dir_all(&captures_dir)
+        .map_err(|_| adb.capture_failure("The capture artifact directory is unavailable"))?;
     let artifact_id = unique_id("artifact");
     let trace_path = captures_dir.join(format!("{artifact_id}.pftrace"));
     let trace_size_bytes = adb
         .transfer_trace(&trace_path)
-        .map_err(|error| adb.capture_failure(&error, active.config.template))?;
+        .map_err(|error| adb.capture_failure(&error))?;
     adb.cleanup_device_files();
     let finished_unix_ms = unix_ms();
     let duration_nanos = finished_unix_ms
@@ -2004,7 +2024,7 @@ fn complete_capture_blocking(
         },
         &adb.cancel,
     );
-    mark_startup_readiness(&mut report, active.startup_unconfirmed);
+    mark_startup_unconfirmed(&mut report);
     if manually_stopped {
         report.messages.push(
             "Capture was stopped manually; configured duration was not a completeness requirement"
@@ -2108,14 +2128,14 @@ fn complete_capture_blocking(
     })
 }
 
-fn mark_startup_readiness(report: &mut super::capture_report::IntegrityReport, unconfirmed: bool) {
-    if unconfirmed {
+fn mark_startup_unconfirmed(report: &mut super::capture_report::IntegrityReport) {
+    if report.status == super::capture_report::IntegrityStatus::Verified {
         report.status = super::capture_report::IntegrityStatus::Unverified;
         report
             .messages
             .retain(|message| message != "Available checks passed.");
-        report.messages.push(STARTUP_UNCONFIRMED.to_owned());
     }
+    report.messages.push(STARTUP_UNCONFIRMED.to_owned());
 }
 
 fn detect_capabilities_blocking(serial: String, cancel: CancellationToken) -> DeviceCapabilities {
@@ -2240,7 +2260,7 @@ impl Capture {
     pub(in crate::trace) fn new(data_dir: Option<PathBuf>) -> Self {
         let (config_draft, config_notice) = match data_dir.as_deref() {
             Some(directory) => match super::capture_config::load_draft(directory) {
-                Ok(Some(text)) => (text, None),
+                Ok(Some(text)) => (super::capture_config::migrate_legacy_default(text), None),
                 Ok(None) => (super::capture_config::default_text().to_owned(), None),
                 Err(error) => (
                     super::capture_config::default_text().to_owned(),
@@ -2571,9 +2591,7 @@ impl Capture {
             sources,
             categories.as_ref(),
         );
-        if config.template == CaptureTemplate::Custom {
-            report.warnings.push(STARTUP_UNCONFIRMED.to_owned());
-        }
+        report.warnings.push(STARTUP_UNCONFIRMED.to_owned());
         if config.template == CaptureTemplate::FullCapture {
             if capabilities.is_none_or(|capabilities| {
                 capabilities.query_error.is_some() || capabilities.data_source_names.is_empty()
@@ -2768,7 +2786,10 @@ impl Capture {
     }
 
     pub(in crate::trace) fn toggle_probe(&mut self, probe: Probe, enabled: bool) {
-        if self.is_active() {
+        if self.is_active()
+            || (probe == Probe::ProcessThreadAssociation
+                && self.selected_template.requires_process_identity())
+        {
             return;
         }
         if enabled {
@@ -3066,9 +3087,7 @@ impl Capture {
     }
 
     pub(in crate::trace) fn startup_unconfirmed(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| active.startup_unconfirmed)
+        self.active.is_some()
     }
 
     /// Starts one explicit capture on the selected online device.
@@ -3150,7 +3169,7 @@ impl Capture {
                         if stop_requested {
                             this.capture.begin_completion(true, cx);
                         } else {
-                            this.capture.schedule_automatic_completion(generation, cx);
+                            this.capture.observe_supervised_completion(generation, cx);
                         }
                     }
                     Err(error) => {
@@ -3198,43 +3217,6 @@ impl Capture {
         if self.state.in_progress() {
             self.state = CaptureState::Idle;
         }
-    }
-
-    fn schedule_automatic_completion(
-        &mut self,
-        generation: u64,
-        cx: &mut Context<crate::trace::TraceWorkspace>,
-    ) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.config.template.uses_supervised_launch())
-        {
-            self.observe_supervised_completion(generation, cx);
-            return;
-        }
-        let Some(delay) = self
-            .active
-            .as_ref()
-            .and_then(|active| active.automatic_delay)
-        else {
-            return;
-        };
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            executor.timer(delay).await;
-            this.update(cx, |this, cx| {
-                if this.capture.generation != generation {
-                    return;
-                }
-                if matches!(this.capture.state, CaptureState::Recording { .. }) {
-                    this.capture.begin_completion(false, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn observe_supervised_completion(
@@ -3433,7 +3415,6 @@ mod tests {
                 capability_query_failed: false,
                 automatic_delay: None,
                 remote,
-                startup_unconfirmed: true,
                 stop_confirmed: Arc::new(AtomicBool::new(false)),
                 stop_signal_sent: Arc::new(AtomicBool::new(false)),
                 manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -3477,7 +3458,7 @@ mod tests {
             .split("let stop_requested = this.capture.accept_started_capture(active);")
             .nth(1)
             .unwrap();
-        assert!(accepted.starts_with("\n                        if stop_requested {\n                            this.capture.begin_completion(true, cx);\n                        } else {\n                            this.capture.schedule_automatic_completion(generation, cx);"));
+        assert!(accepted.starts_with("\n                        if stop_requested {\n                            this.capture.begin_completion(true, cx);\n                        } else {\n                            this.capture.observe_supervised_completion(generation, cx);"));
         let stop = implementation
             .split("pub(in crate::trace) fn stop(")
             .nth(1)
@@ -3504,7 +3485,6 @@ mod tests {
             capability_query_failed: false,
             automatic_delay: None,
             remote: RemoteCapturePaths::new(),
-            startup_unconfirmed: true,
             stop_confirmed: Arc::new(AtomicBool::new(false)),
             stop_signal_sent: Arc::new(AtomicBool::new(false)),
             manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -3668,25 +3648,11 @@ esac
     }
 
     #[::core::prelude::v1::test]
-    fn custom_background_launch_does_not_claim_readiness_and_all_nonzero_exits_fail() {
-        let output = startup_output(
-            2,
-            "1234\n",
-            "Timeout waiting for all data sources to start\n",
+    fn supervisor_launch_requires_success_and_a_valid_pid() {
+        assert_eq!(
+            capture_start_result(&startup_output(0, "1234\n", "")).unwrap(),
+            1234
         );
-        for template in CaptureTemplate::ALL {
-            assert!(capture_start_result(&output, template).is_err());
-            assert_eq!(
-                capture_start_result(&startup_output(0, "1234\n", ""), template).unwrap(),
-                CaptureStart {
-                    pid: 1234,
-                    startup_unconfirmed: matches!(
-                        template,
-                        CaptureTemplate::Custom | CaptureTemplate::FullCapture
-                    ),
-                }
-            );
-        }
         for output in [
             startup_output(2, "", "Timeout waiting for all data sources to start"),
             startup_output(2, "0\n", "Timeout waiting for all data sources to start"),
@@ -3694,7 +3660,7 @@ esac
             startup_output(2, "1234\n", "Failed to open the output file"),
             startup_output(1, "1234\n", "invalid config"),
         ] {
-            assert!(capture_start_result(&output, CaptureTemplate::Custom).is_err());
+            assert!(capture_start_result(&output).is_err());
         }
     }
 
@@ -3709,42 +3675,46 @@ esac
         );
         report.status = super::super::capture_report::IntegrityStatus::Verified;
         report.messages = vec!["Available checks passed.".to_owned()];
-        mark_startup_readiness(&mut report, false);
-        assert_eq!(
-            report.status,
-            super::super::capture_report::IntegrityStatus::Verified
-        );
-        mark_startup_readiness(&mut report, true);
+        mark_startup_unconfirmed(&mut report);
         assert_eq!(
             report.status,
             super::super::capture_report::IntegrityStatus::Unverified
         );
         assert_eq!(report.messages, vec![STARTUP_UNCONFIRMED.to_owned()]);
+        report.status = super::super::capture_report::IntegrityStatus::Issues;
+        mark_startup_unconfirmed(&mut report);
+        assert_eq!(
+            report.status,
+            super::super::capture_report::IntegrityStatus::Issues
+        );
     }
 
     #[cfg(unix)]
     #[::core::prelude::v1::test]
-    fn broad_supervised_launch_retains_owned_trace_and_marks_report_unverified() {
+    fn every_template_uses_supervised_launch_and_pulls_only_after_successful_exit() {
         use std::os::unix::fs::PermissionsExt;
-        for template in [CaptureTemplate::FullCapture, CaptureTemplate::Custom] {
+        for template in CaptureTemplate::ALL {
             let root = TransferTestDirectory::new();
             let executable = root.0.join("fake adb");
             std::fs::write(
                 &executable,
                 r#"#!/bin/sh
 set -eu
+root=$(dirname "$0")
 if [ "$3" = 'shell' ] && [ "$#" -eq 4 ]; then
   case "$4" in
     umask*)
       case "$4" in *'--background'*) exit 92 ;; esac
       printf '1234\n' ;;
-    *'echo pending'*) printf '0\n' ;;
+    *'echo pending'*) touch "$root/exit-confirmed"; printf '0\n' ;;
     *'/proc/1234'*) exit 93 ;;
     *) exit 90 ;;
   esac
 elif [ "$3" = 'shell' ] && [ "$4" = 'stat' ]; then
+  test -f "$root/exit-confirmed"
   printf '4\n'
 elif [ "$3" = 'pull' ]; then
+  test -f "$root/exit-confirmed"
   printf 'data' > "$5"
 elif [ "$3" = 'shell' ] && [ "$4" = 'rm' ]; then
   exit 0
@@ -3760,17 +3730,17 @@ fi
                 "serial".to_owned(),
                 CancellationToken::new(),
             );
-            let started = adb.start_capture(template).unwrap();
-            assert!(started.startup_unconfirmed);
+            let pid = adb.start_capture().unwrap_or_else(|error| {
+                panic!("{template:?}: {error}");
+            });
             let mut config = CaptureConfig::new(template);
             config.duration_seconds = 1;
             config.enabled_probes = Some([Probe::CpuScheduling].into_iter().collect());
-            config.template = template;
             let output = complete_capture_blocking(
                 ActiveCapture {
                     executable,
                     serial: "serial".to_owned(),
-                    pid: started.pid,
+                    pid,
                     config,
                     started_unix_ms: 0,
                     device_model: "fixture".to_owned(),
@@ -3778,7 +3748,6 @@ fi
                     capability_query_failed: false,
                     automatic_delay: Some(Duration::ZERO),
                     remote: adb.remote.clone(),
-                    startup_unconfirmed: started.startup_unconfirmed,
                     stop_confirmed: Arc::new(AtomicBool::new(true)),
                     stop_signal_sent: Arc::new(AtomicBool::new(false)),
                     manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -3825,18 +3794,43 @@ fi
         );
         let verbose = format!("{}\nterminal error", "warning\n".repeat(500));
         assert!(diagnostic_text(verbose.as_bytes(), 2048).ends_with("terminal error"));
-        assert!(diagnostic_text(verbose.as_bytes(), 2048).starts_with("[truncated] "));
+        assert!(diagnostic_text(verbose.as_bytes(), 2048).contains("[truncated]"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn diagnostic_preview_keeps_the_initial_error_and_terminal_context() {
+        let error = "perfetto: unrecognized option '--no-clobber'";
+        let verbose = format!(
+            "{error}\n{}terminal error",
+            "usage documentation\n".repeat(500)
+        );
+        let preview = diagnostic_text(verbose.as_bytes(), 2048);
+        assert!(preview.contains(error), "{preview}");
+        assert!(preview.ends_with("terminal error"));
+        assert!(preview.contains("[truncated]"));
+        assert!(preview.chars().count() <= 2048 + " [truncated] ".len());
+
+        let unicode = format!("初始错误{}最终错误", "诊断".repeat(100));
+        let preview = diagnostic_text(unicode.as_bytes(), 64);
+        assert!(preview.starts_with("初始错误"));
+        assert!(preview.ends_with("最终错误"));
+        assert_eq!(preview.chars().count(), 64 + " [truncated] ".len());
     }
 
     #[cfg(unix)]
     #[::core::prelude::v1::test]
-    fn custom_failure_keeps_diagnostics_and_never_accepts_nonzero_output() {
+    fn capture_failure_keeps_diagnostics_and_never_accepts_nonzero_output() {
         use std::os::unix::fs::PermissionsExt;
-        for (status, size, expected) in [
-            ("7", "4", "exit code 7"),
-            ("143", "4", "exit code 143"),
-            ("0", "0", "captured trace is empty"),
-            ("invalid", "4", "exit status is invalid"),
+        for (template, status, size, expected) in [
+            (CaptureTemplate::FullCapture, "7", "4", "exit code 7"),
+            (CaptureTemplate::SystemOverview, "143", "4", "exit code 143"),
+            (CaptureTemplate::Custom, "0", "0", "captured trace is empty"),
+            (
+                CaptureTemplate::AppPerformance,
+                "invalid",
+                "4",
+                "exit status is invalid",
+            ),
         ] {
             let root = TransferTestDirectory::new();
             let executable = root.0.join("fake adb");
@@ -3870,16 +3864,13 @@ fi
                     executable,
                     serial: "serial".to_owned(),
                     pid: 1234,
-                    config: custom(
-                        "buffers { size_kb: 1024 } duration_ms: 1000 data_sources { config { name: \"linux.ftrace\" } }",
-                    ),
+                    config: CaptureConfig::new(template),
                     started_unix_ms: 0,
                     device_model: "fixture".to_owned(),
                     android_sdk: 34,
                     capability_query_failed: false,
                     automatic_delay: None,
                     remote,
-                    startup_unconfirmed: true,
                     stop_confirmed: Arc::new(AtomicBool::new(true)),
                     stop_signal_sent: Arc::new(AtomicBool::new(false)),
                     manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -3939,10 +3930,7 @@ exit 7
             std::fs::write(&remote.config, "config from stdin\n").unwrap();
             let child_pid_path = root.0.join("actual-pid");
             let mut request = ProcessRequest::new("/bin/sh");
-            request.arguments = vec![
-                "-c".into(),
-                remote.start_command(CaptureTemplate::Custom).into(),
-            ];
+            request.arguments = vec!["-c".into(), remote.start_command().into()];
             request.environment.insert(
                 "PATH".into(),
                 format!("{}:/usr/bin:/bin", root.0.display()).into(),
@@ -3954,7 +3942,7 @@ exit 7
             let output = ProcessRunner
                 .run(&request, &CancellationToken::new())
                 .unwrap();
-            let started = capture_start_result(&output, CaptureTemplate::Custom).unwrap();
+            let started = capture_start_result(&output).unwrap();
             for _ in 0..100 {
                 if std::fs::read(&remote.exit_status).is_ok_and(|text| !text.is_empty()) {
                     break;
@@ -3983,9 +3971,8 @@ exit 7
                     .trim()
                     .parse::<u32>()
                     .unwrap(),
-                started.pid
+                started
             );
-            assert!(started.startup_unconfirmed);
         }
     }
 
@@ -4018,7 +4005,7 @@ exit 7
             request.arguments = vec![
                 "-c".into(),
                 remote
-                    .start_command(CaptureTemplate::Custom)
+                    .start_command()
                     .replace("sleep 0.05", "sleep 0.001")
                     .into(),
             ];
@@ -4029,7 +4016,7 @@ exit 7
             let output = ProcessRunner
                 .run(&request, &CancellationToken::new())
                 .unwrap();
-            assert!(capture_start_result(&output, CaptureTemplate::Custom).is_err());
+            assert!(capture_start_result(&output).is_err());
             for _ in 0..100 {
                 if std::fs::read(&remote.exit_status).is_ok_and(|text| {
                     parse_custom_exit_status(&text).is_ok_and(|code| code.is_some())
@@ -4073,25 +4060,16 @@ fi
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let adb = AdbRunner::new(executable, "serial".to_owned(), CancellationToken::new());
         assert!(
-            adb.start_capture(CaptureTemplate::Custom)
+            adb.start_capture()
                 .unwrap_err()
                 .contains("without returning a background process id")
         );
     }
 
     #[::core::prelude::v1::test]
-    fn custom_auto_completion_observes_exit_and_keeps_the_handle_on_probe_failure() {
+    fn automatic_completion_observes_exit_and_keeps_the_handle_on_probe_failure() {
         let source = include_str!("capture.rs");
         let implementation = source.split("#[cfg(test)]\nmod tests").next().unwrap();
-        let schedule = implementation
-            .split("fn schedule_automatic_completion(")
-            .nth(1)
-            .unwrap()
-            .split("fn observe_supervised_completion(")
-            .next()
-            .unwrap();
-        assert!(schedule.contains("uses_supervised_launch()"));
-        assert!(schedule.contains("self.observe_supervised_completion(generation, cx)"));
         let observe = implementation
             .split("fn observe_supervised_completion(")
             .nth(1)
@@ -4306,7 +4284,10 @@ fi
 set -eu
 printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
 if [ "$3" = 'shell' ] && [ "$#" -eq 4 ]; then
-  printf 'stopped\n'
+  case "$4" in
+    *'echo pending'*) printf '0\n' ;;
+    *) printf 'stopped\n' ;;
+  esac
 elif [ "$3" = 'shell' ] && [ "$4" = 'stat' ]; then
   printf '4\n'
 elif [ "$3" = 'pull' ]; then
@@ -4331,7 +4312,6 @@ fi
                 capability_query_failed: false,
                 automatic_delay: None,
                 remote: RemoteCapturePaths::new(),
-                startup_unconfirmed: false,
                 stop_confirmed: Arc::new(AtomicBool::new(false)),
                 stop_signal_sent: Arc::new(AtomicBool::new(false)),
                 manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -4381,7 +4361,16 @@ fi
         use std::os::unix::fs::PermissionsExt;
         let root = TransferTestDirectory::new();
         let executable = root.0.join("fake adb");
-        std::fs::write(&executable, "#!/bin/sh\nprintf 'stopped\\n'\n").unwrap();
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+case "$4" in
+  *'echo pending'*) printf '0\n' ;;
+  *) printf 'stopped\n' ;;
+esac
+"#,
+        )
+        .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(root.0.join(CAPTURE_CONFIG_PATH_SEGMENT), b"existing file").unwrap();
         let remote = RemoteCapturePaths::new();
@@ -4398,7 +4387,6 @@ fi
                 capability_query_failed: false,
                 automatic_delay: None,
                 remote,
-                startup_unconfirmed: false,
                 stop_confirmed: Arc::new(AtomicBool::new(false)),
                 stop_signal_sent: Arc::new(AtomicBool::new(false)),
                 manual_stop_requested: Arc::new(AtomicBool::new(false)),
@@ -4454,7 +4442,7 @@ fi
         }
         let cancel = CancellationToken::new();
         let launched_at = std::time::Instant::now();
-        let mut active =
+        let active =
             capture_start_blocking(serial, config, directory.clone(), cancel.clone(), false)
                 .unwrap();
         let startup_elapsed = launched_at.elapsed();
@@ -4464,10 +4452,8 @@ fi
             active.remote.trace,
             startup_elapsed.as_millis()
         );
-        let supervised = custom_capture || full_capture;
-        assert_eq!(active.startup_unconfirmed, supervised);
         let manual_stop = std::env::var("APS_TEST_CAPTURE_MANUAL").as_deref() == Ok("1");
-        if supervised && !manual_stop {
+        if !manual_stop {
             let mut adb = AdbRunner::new(
                 active.executable.clone(),
                 active.serial.clone(),
@@ -4490,20 +4476,18 @@ fi
             complete_capture_blocking(active, manual_stop, directory, cancel, Language::English)
                 .unwrap();
         assert!(output.trace_size_bytes > 0);
-        if supervised {
-            assert!(launched_at.elapsed() >= Duration::from_millis(u64::from(delayed_start_ms)));
-            assert_eq!(
-                output.integrity.status,
-                Language::English.text(TextKey::TraceCaptureIntegrityUnverified)
-            );
-            assert!(
-                output
-                    .integrity
-                    .messages
-                    .iter()
-                    .any(|message| message == STARTUP_UNCONFIRMED)
-            );
-        }
+        assert!(launched_at.elapsed() >= Duration::from_millis(u64::from(delayed_start_ms)));
+        assert_eq!(
+            output.integrity.status,
+            Language::English.text(TextKey::TraceCaptureIntegrityUnverified)
+        );
+        assert!(
+            output
+                .integrity
+                .messages
+                .iter()
+                .any(|message| message == STARTUP_UNCONFIRMED)
+        );
         assert_eq!(
             std::fs::metadata(&output.trace_path).unwrap().len(),
             output.trace_size_bytes
@@ -4528,7 +4512,7 @@ fi
             "buffers { size_kb: 1024 } duration_ms: 1000 data_sources { config { name: \"linux.ftrace\" ftrace_config { aps_invalid_field_for_diagnostic_smoke: true } } }",
         );
         let cancel = CancellationToken::new();
-        let mut active =
+        let active =
             capture_start_blocking(serial, config, directory.clone(), cancel.clone(), false)
                 .unwrap();
         let mut adb = AdbRunner::new(
@@ -4759,6 +4743,23 @@ fi
         assert!(!text.contains("vendor.unknown_producer"));
         assert!(matches!(capture.state, CaptureState::Idle));
         assert!(capture.active.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn full_capture_isolates_process_and_package_metadata_buffer() {
+        let mut capture = Capture::new(None);
+        capture.apply_template(CaptureTemplate::FullCapture, BTreeSet::new());
+        assert!(capture.apply_capabilities(0, full_capabilities(&[])));
+        let text = build_config_text(&selected_config(&capture, Some("com.example.app")));
+
+        assert_eq!(text.matches("buffers: {").count(), 2);
+        assert!(text.contains("size_kb: 2048\n  fill_policy: DISCARD"));
+        assert!(text.contains("name: \"linux.process_stats\"\n    target_buffer: 1\n"));
+        assert!(text.contains("name: \"android.packages_list\"\n    target_buffer: 1\n"));
+
+        let system_text = build_config_text(&CaptureConfig::new(CaptureTemplate::SystemOverview));
+        assert_eq!(system_text.matches("buffers: {").count(), 1);
+        assert!(!system_text.contains("target_buffer: 1"));
     }
 
     #[::core::prelude::v1::test]
@@ -5024,7 +5025,7 @@ fi
     }
 
     #[::core::prelude::v1::test]
-    fn original_template_defaults_and_category_configs_remain_unchanged() {
+    fn preset_defaults_and_category_configs_match_expected_probes() {
         use Probe::*;
         let cases: &[(CaptureTemplate, &[Probe], &[&str])] = &[
             (
@@ -5084,17 +5085,20 @@ fi
                     GpuFrequency,
                     Atrace,
                     FrameTimeline,
+                    ProcessThreadAssociation,
                 ],
                 &["gfx", "view", "wm"],
             ),
             (
                 CaptureTemplate::InputLatency,
-                &[CpuScheduling, Atrace],
+                &[CpuScheduling, Atrace, ProcessThreadAssociation],
                 &["input", "view", "wm"],
             ),
             (
                 CaptureTemplate::MemoryProfile,
                 &[
+                    CpuScheduling,
+                    FilesystemIo,
                     NativeHeap,
                     KernelMeminfo,
                     Vmstat,
@@ -5236,6 +5240,81 @@ fi
         assert!(text.contains("meminfo_period_ms: 1000"));
         assert!(text.contains("name: \"android.heapprofd\""));
         assert!(text.contains("process_cmdline: \"com.example.app\""));
+        for event in [
+            "sched/sched_switch",
+            "sched/sched_blocked_reason",
+            "block/block_rq_issue",
+            "block/block_rq_complete",
+        ]
+        .into_iter()
+        .chain(MEMORY_PROFILE_RECLAIM_EVENTS.iter().copied())
+        {
+            assert!(text.contains(&format!("ftrace_events: \"{event}\"")));
+        }
+        let mut custom = CaptureConfig::new(CaptureTemplate::Custom);
+        custom.enabled_probes = Some([Probe::HighFrequencyMemory].into_iter().collect());
+        assert!(!build_config_text(&custom).contains("vmscan/"));
+        config.enabled_probes = Some([Probe::ProcessStats].into_iter().collect());
+        assert!(!build_config_text(&config).contains("vmscan/"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn graphics_and_input_presets_capture_process_identity_without_memory_polling() {
+        for template in [CaptureTemplate::GfxPipeline, CaptureTemplate::InputLatency] {
+            let mut config = CaptureConfig::new(template);
+            let text = build_config_text(&config);
+            assert!(
+                text.contains("name: \"linux.process_stats\""),
+                "{template:?}"
+            );
+            assert!(text.contains("scan_all_processes_on_start: true"));
+            assert!(text.contains("record_thread_names: true"));
+            assert!(text.contains("name: \"android.packages_list\""));
+            assert!(!text.contains("proc_stats_poll_ms"));
+            assert!(!text.contains("atrace_apps:"));
+
+            config.target_package = Some("com.example.app".to_owned());
+            let text = build_config_text(&config);
+            assert!(text.contains("atrace_apps: \"com.example.app\""));
+            assert!(text.contains("name: \"linux.process_stats\""));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn graphics_and_input_capture_keeps_identity_with_explicit_probe_selection() {
+        for template in [CaptureTemplate::GfxPipeline, CaptureTemplate::InputLatency] {
+            let mut capture = Capture::new(None);
+            capture.apply_template(template, BTreeSet::new());
+            capture.toggle_probe(Probe::ProcessThreadAssociation, false);
+            assert!(
+                capture
+                    .enabled_probes
+                    .contains(&Probe::ProcessThreadAssociation)
+            );
+
+            // Even a selection resolved without the optional probe must still
+            // send the metadata source in the actual recording config.
+            capture
+                .enabled_probes
+                .remove(&Probe::ProcessThreadAssociation);
+            let config = selected_config(&capture, None);
+            let text = build_config_text(&config);
+            let report = super::super::capture_config::preflight(&text, None, None);
+            assert!(report.can_start(), "{template:?}: {:?}", report.errors);
+            assert!(
+                report
+                    .data_sources
+                    .iter()
+                    .any(|source| source == "linux.process_stats")
+            );
+            assert!(
+                report
+                    .data_sources
+                    .iter()
+                    .any(|source| source == "android.packages_list")
+            );
+            assert!(!text.contains("proc_stats_poll_ms"));
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -5252,6 +5331,14 @@ fi
     fn custom_template_is_passed_through_unchanged() {
         let text = "buffers { size_kb: 1024 }\nduration_ms: 1000";
         assert_eq!(build_config_text(&custom(text)), text);
+    }
+
+    #[::core::prelude::v1::test]
+    fn custom_default_keeps_native_sampling_but_excludes_java_heap_graph() {
+        let text = crate::trace::capture_config::default_text();
+        assert!(text.contains("name: \"android.heapprofd\""));
+        assert!(!text.contains("name: \"android.java_hprof\""));
+        assert!(!text.contains("java_hprof_config"));
     }
 
     #[::core::prelude::v1::test]
@@ -5321,6 +5408,7 @@ fi
         let data_sources = vec![DataSource {
             name: "track_event",
             config: String::new(),
+            target_buffer: None,
         }];
         let text = compose_config(1_500, 4_096, &data_sources, Some(5_000));
         assert_eq!(
@@ -5564,17 +5652,6 @@ fi
     }
 
     #[::core::prelude::v1::test]
-    fn template_defaults_match_compose() {
-        assert_eq!(
-            CaptureTemplate::InputLatency.default_probes(),
-            [Probe::CpuScheduling, Probe::Atrace].into_iter().collect()
-        );
-        assert!(CaptureTemplate::Custom.default_probes().is_empty());
-        assert_eq!(CaptureTemplate::GfxPipeline.default_probes().len(), 5);
-        assert_eq!(CaptureTemplate::MemoryProfile.default_probes().len(), 9);
-    }
-
-    #[::core::prelude::v1::test]
     fn config_validation_rejects_out_of_range_values_and_empty_custom_configs() {
         let mut config = CaptureConfig::new(CaptureTemplate::SystemOverview);
         config.duration_seconds = 0;
@@ -5694,39 +5771,27 @@ fi
     }
 
     #[::core::prelude::v1::test]
-    fn capture_commands_match_the_compose_session_contract() {
+    fn capture_command_uses_one_supervisor_and_pipes_config_to_perfetto() {
         let remote = RemoteCapturePaths::new();
-        let command = remote.start_command(CaptureTemplate::SystemOverview);
+        let command = remote.start_command();
         assert!(remote.trace.starts_with("/data/misc/perfetto-traces/"));
-        assert!(!remote.trace.starts_with("/data/local/tmp/"));
-        assert!(command.contains("perfetto --txt -c - -o"));
-        assert!(command.contains("--background-wait"));
-        assert!(command.contains("--no-clobber"));
-        assert!(command.contains(&remote.trace));
+        assert!(command.contains("exec perfetto --txt -c - -o"));
+        assert!(command.contains("nohup sh -c"));
+        assert_eq!(command.matches("sh -c").count(), 1);
+        assert!(!command.contains("--background"));
+        assert!(!command.contains("--no-clobber"));
         assert!(!command.contains("exec-out"));
-        let custom = remote.start_command(CaptureTemplate::Custom);
-        assert_eq!(custom, remote.start_command(CaptureTemplate::FullCapture));
-        assert!(custom.contains("nohup sh -c"));
-        assert!(custom.contains("--no-clobber"));
-        assert!(!custom.contains("--background"));
-        assert!(custom.contains("wait \"$pid\""));
-        assert!(custom.contains("trap \"\" HUP"));
-        assert!(custom.contains(&format!("</dev/null >>{} 2>&1", remote.log)));
-        assert!(custom.contains(&format!(") 2>&1 | tail -c 8192 >{}", remote.log)));
-        assert!(custom.contains(".accepted"));
-        assert!(!custom.contains("kill -"));
-        for template in CaptureTemplate::ALL {
-            let command = remote.start_command(template);
-            if matches!(
-                template,
-                CaptureTemplate::Custom | CaptureTemplate::FullCapture
-            ) {
-                assert!(command.contains("nohup sh -c"));
-                assert!(!command.contains("--background"));
-            } else {
-                assert!(command.contains("--background-wait"));
-            }
-        }
+        assert!(command.contains("[ -e "));
+        assert!(command.contains("[ -L "));
+        let outer_guard = command.find("if [ -e ").unwrap();
+        let supervisor = command.find("nohup sh -c").unwrap();
+        assert!(outer_guard < supervisor);
+        assert!(command.contains("wait \"$pid\""));
+        assert!(command.contains("trap \"\" HUP"));
+        assert!(command.contains(&format!("</dev/null >>{} 2>&1", remote.log)));
+        assert!(command.contains(") 2>&1 | tail -c 8192 >\"$4\""));
+        assert!(command.contains(".accepted"));
+        assert!(!command.contains("kill -"));
         let another = RemoteCapturePaths::new();
         assert_ne!(remote.config, another.config);
         assert_ne!(remote.trace, another.trace);
@@ -5741,7 +5806,7 @@ fi
             "serial".to_owned(),
             CancellationToken::new(),
         );
-        let start_command = adb.remote.start_command(CaptureTemplate::SystemOverview);
+        let start_command = adb.remote.start_command();
         for command in [
             start_command.as_str(),
             DEVICE_INFO_COMMAND,
