@@ -35,15 +35,52 @@ const FRAME_PUMP_IDLE_WAIT: Duration = Duration::from_millis(8);
 /// Texture-upload bandwidth the mirror allows itself: each promoted frame
 /// uploads a fresh full-resolution image into GPUI's sprite atlas, and at
 /// stream cadence that churned hundreds of MB/s of GPU allocations - enough to
-/// wedge the display stack (Xorg died mid-cast). The promotion gap adapts so
+/// wedge the display stack (Xorg died mid-cast) before the ADR 0041 tile
+/// retirement fix bounded the churn. The promotion gap adapts so
 /// width*height*4 bytes per promotion stay under this rate, with a floor at
 /// `PROMOTE_MIN_GAP`; the pump still drains at stream cadence and keeps the
 /// newest frame meanwhile.
-const PROMOTE_UPLOAD_CAP: f64 = 128.0 * 1024.0 * 1024.0;
-/// Fastest promotion cadence regardless of frame size. 33 ms lets the Fluent
-/// preset promote every frame of its 30 fps stream, matching scrcpy's display
-/// cadence; heavier presets stay bounded by the upload budget above.
-const PROMOTE_MIN_GAP: Duration = Duration::from_millis(33);
+///
+/// The default covers the full Native stream rate on the largest reference
+/// device (TB710FU 3200×2000: 25.6 MB/frame × 30 fps = 768 MiB/s) so the
+/// preset is no longer a 5 fps slideshow, and keeps HD 60 fps unthrottled
+/// (1000×1600: 6.4 MB/frame × 60 fps = 384 MiB/s). This sits ~1.3× above the
+/// upload traffic scrcpy demonstrably sustains on the same iGPU class
+/// (NV12 9.6 MB/frame × 60 fps = 576 MB/s), and the ADR 0041 retirement fix
+/// keeps tile lifetime bounded, so the rate no longer accumulates.
+/// Weaker hosts can dial it back (the original ADR 0040 budget was
+/// 128 MiB/s = 134217728) via `APS_MIRROR_UPLOAD_CAP` (bytes/s).
+pub const PROMOTE_UPLOAD_CAP_ENV: &str = "APS_MIRROR_UPLOAD_CAP";
+const DEFAULT_PROMOTE_UPLOAD_CAP: f64 = 768.0 * 1024.0 * 1024.0;
+
+/// `APS_MIRROR_UPLOAD_CAP` (bytes/s), parsed once per process; falls back to
+/// `DEFAULT_PROMOTE_UPLOAD_CAP` when unset or unparsable.
+fn promote_upload_cap() -> f64 {
+    static CAP: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_upload_cap(std::env::var(PROMOTE_UPLOAD_CAP_ENV).ok().as_deref()))
+}
+
+/// Pure form of [`promote_upload_cap`]: `None`/unparsable/non-positive yields
+/// the default.
+fn parse_upload_cap(value: Option<&str>) -> f64 {
+    value
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| *value > 0.0)
+        .unwrap_or(DEFAULT_PROMOTE_UPLOAD_CAP)
+}
+
+/// Promotion gap for a BGRA frame of `bytes` under the upload cap and the
+/// cadence floor: the time the mirror must wait between texture uploads.
+/// Pure so every preset's display ceiling is testable (see `tests`).
+fn promotion_gap(bytes: u64) -> Duration {
+    let bandwidth_gap = Duration::from_secs_f64(bytes as f64 / promote_upload_cap());
+    bandwidth_gap.max(PROMOTE_MIN_GAP)
+}
+
+/// Fastest promotion cadence regardless of frame size. 16.7 ms lets the HD
+/// preset promote every frame of its 60 fps stream; heavier presets stay
+/// bounded by the upload budget above.
+const PROMOTE_MIN_GAP: Duration = Duration::from_millis(17);
 /// Slack subtracted from the promotion gate so a stream delivering exactly one
 /// frame per gate is not halved by jitter (see `drain_frame`).
 const PROMOTE_GAP_TOLERANCE: Duration = Duration::from_millis(6);
@@ -95,10 +132,13 @@ pub(crate) struct ScreencastWorkspace {
     session: Option<Arc<ScrcpySession>>,
     state: ScrcpySessionState,
     frames: Option<FrameReceiver>,
-    /// Latest decoded frame promoted to a render image; BGRA bytes are consumed
-    /// directly by GPUI (Skia N32 layout, matching the Kotlin pipeline).
-    frame: Option<Arc<RenderImage>>,
-    /// Decoded frame dimensions (RenderImage exposes no size accessor).
+    /// Latest decoded frame staged for the mirror. ADR 0044: the frame stays
+    /// NV12 end to end — painting uploads its two planes as dynamic GPU
+    /// textures and converts to RGB in the shader, so the CPU never touches
+    /// pixels.
+    frame: Option<Arc<Nv12Frame>>,
+    /// Decoded frame dimensions (kept alongside the frame for the viewport
+    /// math and the surface key release).
     frame_size: Option<(u32, u32)>,
     screen_off: bool,
     power_key_active: bool,
@@ -123,13 +163,13 @@ pub(crate) struct ScreencastWorkspace {
     display_fps: u32,
     /// Last promotion instant, for the `PROMOTE_MIN_GAP` throttle.
     last_promoted: Option<std::time::Instant>,
-    /// Frames whose atlas tiles still need releasing. GPUI uploads every
-    /// promoted frame as a new atlas tile keyed by image id and only frees a
-    /// tile when `drop_image` is called - the Render source never evicts on its
-    /// own, so skipping the release leaks one full-resolution texture per
-    /// promoted frame in the GPU/GTT until the window closes (that leak is
-    /// what froze the display stack after minutes of casting).
-    retired_images: Vec<Arc<RenderImage>>,
+    /// The dynamic NV12 surface currently on screen: its stable paint key and
+    /// frame size, so [`Window::drop_nv12`] can release the two tiles when
+    /// the session ends. A leaked dynamic tile is the ADR 0041 failure class.
+    active_surface: Option<(u64, (u32, u32))>,
+    /// Surfaces whose dynamic tiles still need releasing, drained in
+    /// `render()` where a Window handle exists.
+    retired_surfaces: Vec<(u64, (u32, u32))>,
     /// The mirror owns the whole window (shell-rendered overlay; ESC exits).
     fullscreen: bool,
     /// Focus anchor of the overlay so ESC reaches it without a global binding.
@@ -174,7 +214,8 @@ impl ScreencastWorkspace {
             tick_started_at: std::time::Instant::now(),
             display_fps: 0,
             last_promoted: None,
-            retired_images: Vec::new(),
+            active_surface: None,
+            retired_surfaces: Vec::new(),
             fullscreen: false,
             fullscreen_focus: cx.focus_handle(),
             send_input,
@@ -292,10 +333,14 @@ impl ScreencastWorkspace {
                             {
                                 this.fullscreen = false;
                             }
-                            if !matches!(state, ScrcpySessionState::Running { .. })
-                                && let Some(previous) = this.frame.take()
-                            {
-                                this.retired_images.push(previous);
+                            if !matches!(state, ScrcpySessionState::Running { .. }) {
+                                this.frame = None;
+                                // The dynamic surface dies with the session;
+                                // its tiles release in render() where a
+                                // Window handle exists.
+                                if let Some(surface) = this.active_surface.take() {
+                                    this.retired_surfaces.push(surface);
+                                }
                             }
                             this.state = state;
                             cx.notify();
@@ -403,10 +448,10 @@ impl ScreencastWorkspace {
         .detach();
     }
 
-    /// Drains the frame channel and promotes the newest frame to a render
-    /// image; extra frames are dropped (the display semantics keep only the
-    /// latest frame). Reports whether frames arrived, the channel went quiet,
-    /// or the session ended.
+    /// Drains the frame channel and promotes the newest frame for display;
+    /// extra frames are dropped (the display semantics keep only the latest
+    /// frame). Reports whether frames arrived, the channel went quiet, or the
+    /// session ended.
     fn drain_frame(&mut self, cx: &mut Context<Self>) -> PumpOutcome {
         let Some(receiver) = self.frames.as_ref() else {
             return PumpOutcome::Disconnected;
@@ -424,23 +469,22 @@ impl ScreencastWorkspace {
             }
         }
         // Throttle promotions, not drains: the pump keeps consuming the socket
-        // at stream cadence, but only one texture per `PROMOTE_MIN_GAP` reaches
-        // the GPU. `promoted` reports whether this pass actually promoted, so an
-        // skipped pass parks the pump in its short idle wait instead of hot-
-        // spinning between frames the display will not show.
+        // at stream cadence, but only one surface update per promotion gap
+        // reaches the GPU. ADR 0044: promotion now just stages the NV12 frame
+        // — painting uploads its planes as dynamic tiles and converts in the
+        // shader, so a promotion costs no CPU pixel work and the gate bytes
+        // are the NV12 plane bytes (1.5/pixel) actually uploaded.
         let mut promoted = false;
         if let Some(frame) = latest {
-            self.frame_size = Some((frame.width, frame.height));
             let now = std::time::Instant::now();
-            let bytes = u64::from(frame.width) * u64::from(frame.height) * 4;
-            let bandwidth_gap = Duration::from_secs_f64(bytes as f64 / PROMOTE_UPLOAD_CAP);
-            let gap = bandwidth_gap.max(PROMOTE_MIN_GAP);
+            let bytes = u64::from(frame.width) * u64::from(frame.height) * 3 / 2;
+            let gap = promotion_gap(bytes);
             // Compare against a gate slightly *shorter* than the gap. A stream
-            // that delivers one frame per gap lands within a millisecond either
-            // side of it, and an exact `>=` comparison then drops every other
-            // frame - the beat between the gate and the stream cadence halved
-            // the displayed rate (measured: 29-30 fps decoded and delivered by
-            // the session, ~10-20 fps shown).
+            // that delivers one frame per gap lands within a millisecond
+            // either side of it, and an exact `>=` comparison then drops every
+            // other frame - the beat between the gate and the stream cadence
+            // halved the displayed rate (measured: 29-30 fps decoded and
+            // delivered by the session, ~10-20 fps shown).
             let gate = gap.saturating_sub(PROMOTE_GAP_TOLERANCE);
             let due = self
                 .last_promoted
@@ -448,12 +492,16 @@ impl ScreencastWorkspace {
             if due {
                 self.last_promoted = Some(now);
                 self.promoted_since_tick += 1;
-                let next = Arc::new(to_render_image(frame));
-                if let Some(previous) = self.frame.replace(next) {
-                    self.retired_images.push(previous);
-                }
-                promoted = true;
+                self.frame_size = Some((frame.width, frame.height));
+                // The dynamic surface key is the session generation: one
+                // stable tile pair per session, released at stop/replace.
+                self.active_surface = Some((
+                    self.generation,
+                    (frame.width, frame.height),
+                ));
+                self.frame = Some(Arc::new(frame));
                 cx.notify();
+                promoted = true;
             }
         }
         if !connected {
@@ -477,6 +525,12 @@ impl ScreencastWorkspace {
         let generation = self.generation;
         self.error = None;
         self.notice = None;
+        // A fresh session must not replay the previous one's last decoded
+        // frame, and its dynamic surface dies with it.
+        self.frame = None;
+        if let Some(surface) = self.active_surface.take() {
+            self.retired_surfaces.push(surface);
+        }
         if let Some(session) = self.session.take() {
             session.stop();
         }
@@ -518,10 +572,13 @@ impl ScreencastWorkspace {
     fn stop(&mut self, cx: &mut Context<Self>) {
         // A stopped session has no surface to show fullscreen.
         self.fullscreen = false;
-        if let Some(previous) = self.frame.take() {
-            self.retired_images.push(previous);
-        }
+        self.frame = None;
+        // The generation bump invalidates the surface; its dynamic tiles
+        // release in render() where a Window handle exists.
         self.generation = self.generation.wrapping_add(1);
+        if let Some(surface) = self.active_surface.take() {
+            self.retired_surfaces.push(surface);
+        }
         if let Some(session) = self.session.take() {
             session.stop();
         }
@@ -548,7 +605,7 @@ impl ScreencastWorkspace {
     }
 
     /// Contain-fit viewport for the latest frame inside the canvas bounds
-    /// (spec §8.1); the `img` element uses `ObjectFit::Contain`, so this
+    /// (spec §8.1); the mirror paints at the contain-fit rect, so this
     /// computation mirrors the displayed letterbox rect.
     fn viewport(&self) -> Option<Viewport> {
         let bounds = self.canvas_bounds?;
@@ -937,20 +994,6 @@ fn unix_millis() -> u128 {
         .unwrap_or_default()
 }
 
-/// Converts the decoded NV12 to BGRA and wraps it into GPUI's render image.
-/// The conversion runs here, once per *promoted* frame: frames the throttle
-/// skips are never paid for, and the byte order matches GPUI's BGRA render
-/// format (Skia N32), so no channel swap is needed after YUV→RGB.
-fn to_render_image(frame: Nv12Frame) -> RenderImage {
-    let width = frame.width.max(1);
-    let height = frame.height.max(1);
-    let mut pixels = frame.to_bgra();
-    pixels.resize((width as usize) * (height as usize) * 4, 0);
-    let buffer = image::ImageBuffer::from_raw(width, height, pixels)
-        .unwrap_or_else(|| image::ImageBuffer::new(width, height));
-    RenderImage::new([image::Frame::new(buffer)])
-}
-
 /// Full-window mirror overlay: the shell mounts it as the last child of the
 /// window root, so it covers the title bar and navigation rail and the frame
 /// gets every pixel the window has.
@@ -985,8 +1028,9 @@ impl ScreencastWorkspace {
                 .size_full(),
             );
         if let Some(frame) = frame {
-            surface = surface.child(Self::mirror_image(
+            surface = surface.child(Self::mirror_canvas(
                 frame,
+                self.generation,
                 // Fullscreen overlay: the canvas probe owns these bounds while
                 // the overlay is up.
                 self.viewport(),
@@ -1036,23 +1080,42 @@ impl ScreencastWorkspace {
 }
 
 impl ScreencastWorkspace {
-    /// The mirror image, placed at the contain-fit viewport with explicit pixel
-    /// geometry. GPUI resolves a percentage height against the canvas, but the
-    /// image element fell back to its aspect ratio instead - it ended up taller
-    /// than the canvas, and the overflow clip cut off the bottom of the device
-    /// (its dock). Sizing the element to the exact viewport, which the touch
-    /// mapping already uses, keeps picture and input consistent and letterboxes
-    /// instead of cropping. `bounds` is the canvas rect the probe last reported.
-    fn mirror_image(
-        frame: Arc<RenderImage>,
+    /// The mirror surface, placed at the contain-fit viewport with explicit
+    /// pixel geometry — the same rectangle the touch mapping computes, so
+    /// picture and input stay consistent and letterboxing replaces cropping.
+    /// ADR 0044: the frame paints through `Window::paint_nv12`: its Y and UV
+    /// planes upload as dynamic atlas tiles under one session-stable key and
+    /// convert to RGB in the fragment shader, so the CPU never touches pixels
+    /// and the upload carries 1.5 bytes per pixel instead of 4. `bounds` is
+    /// the canvas rect the probe last reported.
+    fn mirror_canvas(
+        frame: Arc<Nv12Frame>,
+        key: u64,
         viewport: Option<Viewport>,
         bounds: Option<Bounds<Pixels>>,
     ) -> AnyElement {
-        let image = img(ImageSource::Render(frame)).object_fit(ObjectFit::Contain);
+        let paint_frame = frame.clone();
+        let element = canvas(
+            move |_, _, _| {},
+            move |bounds, _: (), window: &mut Window, _: &mut App| {
+                let y_len = (frame.width as usize) * (frame.height as usize);
+                let _ = window.paint_nv12(
+                    bounds,
+                    key,
+                    Size::new(
+                        DevicePixels(frame.width.max(1) as i32),
+                        DevicePixels(frame.height.max(1) as i32),
+                    ),
+                    &paint_frame.nv12[..y_len],
+                    &paint_frame.nv12[y_len..],
+                    1.0,
+                );
+            },
+        );
         match (viewport, bounds) {
             (Some(viewport), Some(bounds)) => {
                 let offset = viewport.origin - bounds.origin;
-                image
+                element
                     .absolute()
                     .left(offset.x)
                     .top(offset.y)
@@ -1062,7 +1125,7 @@ impl ScreencastWorkspace {
             }
             // The probe has not reported yet (first frame); fall back to the
             // fill behavior for one tick.
-            _ => image.size_full().into_any_element(),
+            _ => element.size_full().into_any_element(),
         }
     }
 
@@ -1138,11 +1201,14 @@ impl ScreencastWorkspace {
 
 impl Render for ScreencastWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Release atlas tiles of replaced frames here, where a Window handle
-        // exists: drain_frame only has the entity context.
-        if !self.retired_images.is_empty() {
-            for image in self.retired_images.drain(..) {
-                cx.drop_image(image, Some(window));
+        // Release dynamic NV12 tiles of retired surfaces here, where a Window
+        // handle exists: drain_frame only has the entity context (ADR 0044;
+        // a leaked dynamic tile is the ADR 0041 failure class).
+        if !self.retired_surfaces.is_empty() {
+            for (key, (width, height)) in self.retired_surfaces.drain(..) {
+                window
+                    .drop_nv12(key, Size::new(DevicePixels(width as i32), DevicePixels(height as i32)))
+                    .ok();
             }
         }
         let language = self.language;
@@ -1196,8 +1262,9 @@ impl Render for ScreencastWorkspace {
                 .size_full(),
             )
             .when(is_running && frame.is_some(), |area| {
-                area.child(Self::mirror_image(
+                area.child(Self::mirror_canvas(
                     frame.expect("frame checked"),
+                    self.generation,
                     self.viewport(),
                     self.canvas_bounds,
                 ))
@@ -1605,6 +1672,56 @@ mod tests {
         assert_eq!(
             suggested_recording_name("192.168.1.5:5555", 7),
             "record_192.168.1.5_5555_7.mp4"
+        );
+    }
+
+    /// Every preset must promote at (at least) its stream rate on the largest
+    /// reference device: the display gate must not turn a 30 fps Native or a
+    /// 60 fps HD stream into a slideshow. ADR 0044: the gate counts the bytes
+    /// actually uploaded — the NV12 planes (1.5 bytes/pixel) — not BGRA. The
+    /// gate a stream frame must clear is `promotion_gap(bytes) -
+    /// PROMOTE_GAP_TOLERANCE`; a stream delivering one frame per cadence
+    /// promotes every frame when the gate is below the cadence.
+    #[::core::prelude::v1::test]
+    fn display_gate_permits_full_stream_rate_at_reference_resolutions() {
+        let tolerance = PROMOTE_GAP_TOLERANCE.as_millis() as f64;
+        // TB710FU 3200×2000 Native: 9.6 MB of NV12 planes per frame at 30 fps.
+        let native_gate = (promotion_gap(3200 * 2000 * 3 / 2).as_millis() as f64) - tolerance;
+        assert!(
+            native_gate <= 33.4,
+            "Native 30 fps stream must promote every frame, gate {native_gate:.1} ms"
+        );
+        // TB710FU 1000×1600 HD: 2.4 MB/frame at 60 fps.
+        let hd_gate = (promotion_gap(1000 * 1600 * 3 / 2).as_millis() as f64) - tolerance;
+        assert!(
+            hd_gate <= 16.8,
+            "HD 60 fps stream must promote every frame, gate {hd_gate:.1} ms"
+        );
+        // Fluent 800×1280: 1.5 MB/frame at 30 fps.
+        let fluent_gate = (promotion_gap(800 * 1280 * 3 / 2).as_millis() as f64) - tolerance;
+        assert!(
+            fluent_gate <= 33.4,
+            "Fluent must stay full rate, gate {fluent_gate:.1} ms"
+        );
+    }
+
+    /// The cap override matches the documented values: unparsable or
+    /// non-positive input falls back to the default, and the historical
+    /// ADR 0040 budget (128 MiB/s) is still reachable via the env var.
+    #[::core::prelude::v1::test]
+    fn upload_cap_parsing_falls_back_and_honors_override() {
+        assert_eq!(
+            parse_upload_cap(None),
+            DEFAULT_PROMOTE_UPLOAD_CAP,
+            "unset env → default"
+        );
+        assert_eq!(parse_upload_cap(Some("abc")), DEFAULT_PROMOTE_UPLOAD_CAP);
+        assert_eq!(parse_upload_cap(Some("0")), DEFAULT_PROMOTE_UPLOAD_CAP);
+        assert_eq!(parse_upload_cap(Some("-5")), DEFAULT_PROMOTE_UPLOAD_CAP);
+        assert_eq!(
+            parse_upload_cap(Some("134217728")),
+            128.0 * 1024.0 * 1024.0,
+            "the ADR 0040 budget stays reachable"
         );
     }
 }

@@ -55,3 +55,6 @@ google-services.json
 
 !rust-desktop/crates/aps-memory/src/bin/
 !rust-desktop/crates/aps-memory/src/bin/worker.rs
+
+# Rust build artifacts (vendored crates build standalone during tests)
+target/

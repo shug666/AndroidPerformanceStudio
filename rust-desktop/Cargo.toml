@@ -29,3 +29,13 @@ debug = 1
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Vendored rendering stack for the scrcpy-isomorphic mirror path (ADR 0044):
+# gpui-pre 0.3.11 (gpui snapshot of zed@f816e1f) + its wgpu renderer. The
+# versions are unchanged from the crates.io pins; the vendored copies only add
+# the Nv12Sprite primitive, its R8/Rg8 dynamic atlas textures and the
+# YUV→RGB shader. When upgrading gpui-kit, re-apply the patch on the new
+# snapshot — the patch sites are tagged `APS-NV12` in both crates.
+[patch.crates-io]
+gpui-pre = { path = "../third_party/gpui-pre" }
+gpui-pre-wgpu = { path = "../third_party/gpui-pre-wgpu" }

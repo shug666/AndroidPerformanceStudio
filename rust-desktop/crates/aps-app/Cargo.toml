@@ -53,6 +53,17 @@ embed-resource = "=3.0.12"
 # Verify that the desktop export producer and the offline reader agree.
 aps-frame-mcp = { path = "../aps-frame-mcp" }
 
+# ADR 0044: headless GPU readback gate for the NV12 shader conversion — the
+# scrcpy-isomorphic mirror path replaces the yuvutils CPU conversion, and the
+# shader output must stay within rounding of it (≤4 per channel). The crate
+# names below are the vendored packages' lib names (`gpui`, `gpui_wgpu`).
+[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
+anyhow = "1"
+gpui-pre = { version = "=0.3.11" }
+gpui-pre-wgpu = { version = "=0.3.11", features = ["test-support"] }
+wgpu = "30.0.1"
+yuvutils-rs = "0.8.3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSApplication", "NSImage", "NSMenu", "NSMenuItem"] }
