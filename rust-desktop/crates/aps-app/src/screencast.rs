@@ -137,6 +137,14 @@ pub(crate) struct ScreencastWorkspace {
     /// textures and converts to RGB in the shader, so the CPU never touches
     /// pixels.
     frame: Option<Arc<Nv12Frame>>,
+    /// Windows only: the promoted frame converted to BGRA, painted through the
+    /// regular RenderImage path (the DirectX backend has no NV12 shader yet).
+    /// Its atlas tiles are keyed per image, so retired ones go through
+    /// `drop_image` in render - the ADR 0041 leak class otherwise repeats.
+    #[cfg(target_os = "windows")]
+    render_image: Option<Arc<RenderImage>>,
+    #[cfg(target_os = "windows")]
+    retired_images: Vec<Arc<RenderImage>>,
     /// Decoded frame dimensions (kept alongside the frame for the viewport
     /// math and the surface key release).
     frame_size: Option<(u32, u32)>,
@@ -216,6 +224,10 @@ impl ScreencastWorkspace {
             last_promoted: None,
             active_surface: None,
             retired_surfaces: Vec::new(),
+            #[cfg(target_os = "windows")]
+            render_image: None,
+            #[cfg(target_os = "windows")]
+            retired_images: Vec::new(),
             fullscreen: false,
             fullscreen_focus: cx.focus_handle(),
             send_input,
@@ -340,6 +352,10 @@ impl ScreencastWorkspace {
                                 // Window handle exists.
                                 if let Some(surface) = this.active_surface.take() {
                                     this.retired_surfaces.push(surface);
+                                }
+                                #[cfg(target_os = "windows")]
+                                if let Some(image) = this.render_image.take() {
+                                    this.retired_images.push(image);
                                 }
                             }
                             this.state = state;
@@ -493,12 +509,19 @@ impl ScreencastWorkspace {
                 self.last_promoted = Some(now);
                 self.promoted_since_tick += 1;
                 self.frame_size = Some((frame.width, frame.height));
-                // The dynamic surface key is the session generation: one
-                // stable tile pair per session, released at stop/replace.
-                self.active_surface = Some((
-                    self.generation,
-                    (frame.width, frame.height),
-                ));
+                #[cfg(target_os = "windows")]
+                {
+                    let next = Arc::new(RenderImage::new([image::Frame::new(frame.to_bgra())]));
+                    if let Some(previous) = self.render_image.replace(next) {
+                        self.retired_images.push(previous);
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    // The dynamic surface key is the session generation: one
+                    // stable tile pair per session, released at stop/replace.
+                    self.active_surface = Some((self.generation, (frame.width, frame.height)));
+                }
                 self.frame = Some(Arc::new(frame));
                 cx.notify();
                 promoted = true;
@@ -530,6 +553,10 @@ impl ScreencastWorkspace {
         self.frame = None;
         if let Some(surface) = self.active_surface.take() {
             self.retired_surfaces.push(surface);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(image) = self.render_image.take() {
+            self.retired_images.push(image);
         }
         if let Some(session) = self.session.take() {
             session.stop();
@@ -578,6 +605,10 @@ impl ScreencastWorkspace {
         self.generation = self.generation.wrapping_add(1);
         if let Some(surface) = self.active_surface.take() {
             self.retired_surfaces.push(surface);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(image) = self.render_image.take() {
+            self.retired_images.push(image);
         }
         if let Some(session) = self.session.take() {
             session.stop();
@@ -1027,6 +1058,17 @@ impl ScreencastWorkspace {
                 .left_0()
                 .size_full(),
             );
+        #[cfg(target_os = "windows")]
+        if let Some(image) = self.render_image.clone() {
+            surface = surface.child(Self::mirror_canvas(
+                image,
+                // Fullscreen overlay: the canvas probe owns these bounds while
+                // the overlay is up.
+                self.viewport(),
+                self.canvas_bounds,
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
         if let Some(frame) = frame {
             surface = surface.child(Self::mirror_canvas(
                 frame,
@@ -1088,6 +1130,39 @@ impl ScreencastWorkspace {
     /// convert to RGB in the fragment shader, so the CPU never touches pixels
     /// and the upload carries 1.5 bytes per pixel instead of 4. `bounds` is
     /// the canvas rect the probe last reported.
+    #[cfg(not(target_os = "windows"))]
+    /// What the two paint call sites pass on: on Windows the promoted
+    /// RenderImage, elsewhere the decoded NV12 frame.
+    #[cfg(target_os = "windows")]
+    fn has_paintable(&self) -> bool {
+        self.render_image.is_some()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn has_paintable(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn paint_source(&self) -> Arc<RenderImage> {
+        self.render_image.clone().expect("paintable checked")
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn paint_source(&self) -> Arc<Nv12Frame> {
+        self.frame.clone().expect("paintable checked")
+    }
+
+    #[cfg(target_os = "windows")]
+    fn paint_key(&self) -> u64 {
+        0
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn paint_key(&self) -> u64 {
+        self.generation
+    }
+
     fn mirror_canvas(
         frame: Arc<Nv12Frame>,
         key: u64,
@@ -1125,6 +1200,31 @@ impl ScreencastWorkspace {
             }
             // The probe has not reported yet (first frame); fall back to the
             // fill behavior for one tick.
+            _ => element.size_full().into_any_element(),
+        }
+    }
+
+    /// Windows has no NV12 shader backend yet: the promoted frame was already
+    /// converted to a `RenderImage` at promotion (see `drain_frame`), and this
+    /// paints it through the regular image path.
+    #[cfg(target_os = "windows")]
+    fn mirror_canvas(
+        image: Arc<RenderImage>,
+        viewport: Option<Viewport>,
+        bounds: Option<Bounds<Pixels>>,
+    ) -> AnyElement {
+        let element = img(ImageSource::Render(image)).object_fit(ObjectFit::Contain);
+        match (viewport, bounds) {
+            (Some(viewport), Some(bounds)) => {
+                let offset = viewport.origin - bounds.origin;
+                element
+                    .absolute()
+                    .left(offset.x)
+                    .top(offset.y)
+                    .w(viewport.size.width)
+                    .h(viewport.size.height)
+                    .into_any_element()
+            }
             _ => element.size_full().into_any_element(),
         }
     }
@@ -1207,8 +1307,17 @@ impl Render for ScreencastWorkspace {
         if !self.retired_surfaces.is_empty() {
             for (key, (width, height)) in self.retired_surfaces.drain(..) {
                 window
-                    .drop_nv12(key, Size::new(DevicePixels(width as i32), DevicePixels(height as i32)))
+                    .drop_nv12(
+                        key,
+                        Size::new(DevicePixels(width as i32), DevicePixels(height as i32)),
+                    )
                     .ok();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if !self.retired_images.is_empty() {
+            for image in self.retired_images.drain(..) {
+                cx.drop_image(image, Some(window));
             }
         }
         let language = self.language;
@@ -1217,7 +1326,6 @@ impl Render for ScreencastWorkspace {
         let state = self.state.clone();
         let is_running = matches!(state, ScrcpySessionState::Running { .. });
         let is_connecting = state == ScrcpySessionState::Connecting;
-        let frame = self.frame.clone();
 
         // Bounds probe: capture the canvas rect on first layout so pointer
         // events map onto device coordinates.
@@ -1261,10 +1369,10 @@ impl Render for ScreencastWorkspace {
                 .left_0()
                 .size_full(),
             )
-            .when(is_running && frame.is_some(), |area| {
+            .when(is_running && self.has_paintable(), |area| {
                 area.child(Self::mirror_canvas(
-                    frame.expect("frame checked"),
-                    self.generation,
+                    self.paint_source(),
+                    self.paint_key(),
                     self.viewport(),
                     self.canvas_bounds,
                 ))

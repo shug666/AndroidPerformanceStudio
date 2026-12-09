@@ -39,3 +39,8 @@ codegen-units = 1
 [patch.crates-io]
 gpui-pre = { path = "../third_party/gpui-pre" }
 gpui-pre-wgpu = { path = "../third_party/gpui-pre-wgpu" }
+# Vendored with compile fixes for the NV12 atlas kinds the patched gpui-pre
+# adds: the DirectX backend does not implement them, so its matches refuse
+# Nv12 tiles, and the mirror paints through the RenderImage fallback on
+# Windows (see aps-app's cfg(target_os = "windows") branches).
+gpui-pre-windows = { path = "../third_party/gpui-pre-windows" }
