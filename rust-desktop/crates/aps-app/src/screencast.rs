@@ -511,7 +511,19 @@ impl ScreencastWorkspace {
                 self.frame_size = Some((frame.width, frame.height));
                 #[cfg(target_os = "windows")]
                 {
-                    let next = Arc::new(RenderImage::new([image::Frame::new(frame.to_bgra())]));
+                    // GPUI's Frame takes an ImageBuffer, not a raw Vec (the
+                    // resize keeps the legacy defensive padding).
+                    let mut pixels = frame.to_bgra();
+                    pixels.resize((frame.width as usize) * (frame.height as usize) * 4, 0);
+                    let buffer = image::ImageBuffer::from_raw(
+                        frame.width.max(1),
+                        frame.height.max(1),
+                        pixels,
+                    )
+                    .unwrap_or_else(|| {
+                        image::ImageBuffer::new(frame.width.max(1), frame.height.max(1))
+                    });
+                    let next = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
                     if let Some(previous) = self.render_image.replace(next) {
                         self.retired_images.push(previous);
                     }
@@ -1371,15 +1383,29 @@ impl Render for ScreencastWorkspace {
                 .top_0()
                 .left_0()
                 .size_full(),
-            )
-            .when(is_running && self.has_paintable(), |area| {
-                area.child(Self::mirror_canvas(
-                    self.paint_source(),
-                    self.paint_key(),
-                    self.viewport(),
-                    self.canvas_bounds,
-                ))
-            })
+            );
+        // The paint attachment differs per platform: Windows paints the
+        // promoted RenderImage (3-argument mirror_canvas), other targets paint
+        // the NV12 frame through the shader path (4 arguments, with the
+        // surface key).
+        #[cfg(target_os = "windows")]
+        let mut canvas_area = canvas_area.when(is_running && self.has_paintable(), |area| {
+            area.child(Self::mirror_canvas(
+                self.paint_source(),
+                self.viewport(),
+                self.canvas_bounds,
+            ))
+        });
+        #[cfg(not(target_os = "windows"))]
+        let mut canvas_area = canvas_area.when(is_running && self.has_paintable(), |area| {
+            area.child(Self::mirror_canvas(
+                self.paint_source(),
+                self.paint_key(),
+                self.viewport(),
+                self.canvas_bounds,
+            ))
+        });
+        let mut canvas_area = canvas_area
             .when(is_connecting, |area| {
                 area.child(
                     div()
