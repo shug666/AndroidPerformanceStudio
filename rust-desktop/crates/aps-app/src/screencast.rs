@@ -1129,40 +1129,15 @@ impl ScreencastWorkspace {
     /// planes upload as dynamic atlas tiles under one session-stable key and
     /// convert to RGB in the fragment shader, so the CPU never touches pixels
     /// and the upload carries 1.5 bytes per pixel instead of 4. `bounds` is
+    /// The mirror surface, placed at the contain-fit viewport with explicit
+    /// pixel geometry — the same rectangle the touch mapping computes, so
+    /// picture and input stay consistent and letterboxing replaces cropping.
+    /// ADR 0044: the frame paints through `Window::paint_nv12`: its Y and UV
+    /// planes upload as dynamic atlas tiles under one session-stable key and
+    /// convert to RGB in the fragment shader, so the CPU never touches pixels
+    /// and the upload carries 1.5 bytes per pixel instead of 4. `bounds` is
     /// the canvas rect the probe last reported.
     #[cfg(not(target_os = "windows"))]
-    /// What the two paint call sites pass on: on Windows the promoted
-    /// RenderImage, elsewhere the decoded NV12 frame.
-    #[cfg(target_os = "windows")]
-    fn has_paintable(&self) -> bool {
-        self.render_image.is_some()
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn has_paintable(&self) -> bool {
-        self.frame.is_some()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn paint_source(&self) -> Arc<RenderImage> {
-        self.render_image.clone().expect("paintable checked")
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn paint_source(&self) -> Arc<Nv12Frame> {
-        self.frame.clone().expect("paintable checked")
-    }
-
-    #[cfg(target_os = "windows")]
-    fn paint_key(&self) -> u64 {
-        0
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    fn paint_key(&self) -> u64 {
-        self.generation
-    }
-
     fn mirror_canvas(
         frame: Arc<Nv12Frame>,
         key: u64,
@@ -1229,10 +1204,38 @@ impl ScreencastWorkspace {
         }
     }
 
-    /// Pointer mapping of the mirror surface, shared by the inline canvas and
-    /// the fullscreen overlay so both inject identically: press/drag/release
-    /// map to `ACTION_*`, the wheel to scroll, and a double click expands the
-    /// mirror to the whole window.
+    /// What the two paint call sites pass on: on Windows the promoted
+    /// RenderImage, elsewhere the decoded NV12 frame.
+    #[cfg(target_os = "windows")]
+    fn has_paintable(&self) -> bool {
+        self.render_image.is_some()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn has_paintable(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn paint_source(&self) -> Arc<RenderImage> {
+        self.render_image.clone().expect("paintable checked")
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn paint_source(&self) -> Arc<Nv12Frame> {
+        self.frame.clone().expect("paintable checked")
+    }
+
+    #[cfg(target_os = "windows")]
+    fn paint_key(&self) -> u64 {
+        0
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn paint_key(&self) -> u64 {
+        self.generation
+    }
+
     fn mirror_pointer(area: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         area.on_mouse_down(
             MouseButton::Left,
